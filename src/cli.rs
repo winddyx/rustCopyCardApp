@@ -37,7 +37,7 @@ pub enum ColorChoice {
     Never,
 }
 
-/// Camera card copy tool: sy mirror copy plus XXH64 verification.
+/// Camera card verification and copy tool: embedded oc-rsync engine plus XXH64 verification.
 ///
 /// 结构体上派生了 `Parser`，由此获得 `Cli::parse()`（失败时打印帮助并退出）
 /// 和 `Cli::try_parse_from(...)`（返回 `Result`，给测试用）。
@@ -49,7 +49,7 @@ pub enum ColorChoice {
 #[command(
     name = "rcca",
     version,
-    about = "Camera card copy tool: sy mirror copy plus XXH64 verification",
+    about = "Camera card verification and copy tool: embedded oc-rsync engine plus XXH64 verification",
     long_about = None,
     after_help = "Exit codes: 0 success; 1 copy or verify failure; 2 usage error; 3 preflight failure; 130 interrupted."
 )]
@@ -99,56 +99,15 @@ pub struct Cli {
     #[arg(long)]
     pub verify_no_cache: bool,
 
-    /// Remove leftover .sy-*.tmp files from the target before starting
+    /// Remove leftover temp files from the target before starting
     #[arg(long)]
     pub clean_stale: bool,
-
-    // 这一组属性的作用：`short = 'j'` 提供短选项，`value_name = "N"` 决定帮助里的
-    // 占位符写法，`default_value_t` 指定默认值（这里写成 1），
-    // `value_parser = parse_jobs` 指定自定义解析函数，解析失败时报用法错误。
-    // 这些说明写成普通注释：写进文档注释会多出一段 `--help` 文字。
-    /// Number of parallel file transfers passed to sy (sy's -j), 1-64, 1 means serial
-    #[arg(short = 'j', long, value_name = "N", default_value_t = 1, value_parser = parse_jobs)]
-    pub jobs: usize,
 
     // `value_enum` 声明取值范围来自 `ValueEnum` 的派生实现；
     // `default_value_t = ColorChoice::Auto` 用类型自身的值作默认值。
     /// Colour policy for the progress line (defaults to NO_COLOR, TERM and TTY)
     #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
     pub color: ColorChoice,
-}
-
-/// `-j` 的上限。每个校验线程持有一块 1 MiB 缓冲区，sy 侧也会同时发起同样多的传输，
-/// 过大的取值只会把内存与线程数推高，对复制速度没有帮助。
-pub const MAX_JOBS: usize = 64;
-
-/// 拒绝 0、非数字和超过上限的取值：sy 至少需要一个传输槽位，而线程数必须有界。
-///
-/// 这个函数要交给 clap 当 `value_parser`，所以签名是固定的：
-/// 输入 `&str`，输出 `Result<T, String>`，`Err` 里的文字会作为报错原因打印。
-///
-/// 流程分三步：先 `parse()` 把字符串转成 `usize`（`map_err` 把解析错误改写成
-/// 带原值的友好提示），再判断 0 与上限。分开判断比拼一条复杂的错误信息更直观。
-fn parse_jobs(raw: &str) -> Result<usize, String> {
-    // `raw.parse()` 的目标类型由左边的 `let jobs: usize` 推断出来，这里显式标注了类型，
-    // 否则链式调用上的 `map_err` 无法确定要解析成什么。
-    // `map_err` 只处理 `Err` 分支：把底层解析错误替换成带原值的提示文本。
-    // 末尾的 `?` 表示失败就带 `Err` 提前返回，成功则解包出 `usize` 赋给 `jobs`。
-    let jobs: usize = raw
-        .parse()
-        .map_err(|_| format!("`{raw}` is not a positive number"))?;
-    // `?` 只能出现在返回 `Result`（或 `Option`）的函数里；上面那一行如果失败，
-    // 就会带着改写后的错误信息直接返回，下面的判断因此只处理数值合法的情况。
-    if jobs == 0 {
-        // clap 会把这里返回的 `String` 打印成"invalid value ...: jobs must be at least 1"。
-        return Err("jobs must be at least 1".to_string());
-    }
-    if jobs > MAX_JOBS {
-        // 超过上限时明确拒绝：几百个线程同时各持一块缓冲区没有意义。
-        return Err(format!("jobs must be at most {MAX_JOBS}"));
-    }
-    // 包成 `Ok` 返回；最后一个表达式就是函数返回值，所以不写 `return`。
-    Ok(jobs)
 }
 
 // `#[cfg(test)]` 表示这个模块只在 `cargo test` 时编译，正式构建里完全不存在，
@@ -164,15 +123,8 @@ mod tests {
     // 靠 panic 表示失败（`assert!` 系列就是"不成立就 panic"）。
     #[test]
     fn cli_parses_defaults() {
-        // 用 `try_parse_from` 而不是 `parse`：前者返回 `Result`，测试里出错会失败而不是退出进程。
-        // 参数数组的第一个元素是程序名，clap 约定如此；`unwrap()` 在这里可以接受，
-        // 因为解析失败就说明测试该失败。
         let cli = Cli::try_parse_from(["rcca", "src", "dst"]).unwrap();
-        // `assert_eq!` 在不相等时打印两侧的值，比 `assert!(a == b)` 更好定位问题。
         assert_eq!(cli.color, ColorChoice::Auto);
-        assert_eq!(cli.jobs, 1);
-        // 布尔选项默认 false，这里逐个确认默认值没有被写反；
-        // `assert!` 只需要真假值，`!x` 表示取反。
         assert!(!cli.keep_source_name);
         assert!(!cli.skip_unreadable);
         assert!(!cli.fail_fast);
@@ -182,48 +134,20 @@ mod tests {
 
     #[test]
     fn color_flag_parses() {
-        // 选项和取值分两个数组元素写，与命令行里空格分隔一致。
         let cli = Cli::try_parse_from(["rcca", "src", "dst", "--color", "never"]).unwrap();
         assert_eq!(cli.color, ColorChoice::Never);
-        // 非法取值应当被 clap 拒绝：`is_err()` 说明解析没有成功。
-        // 这里不断言具体错误文字，只要求"解析失败"，避免测试耦合 clap 的措辞。
         assert!(Cli::try_parse_from(["rcca", "src", "dst", "--color", "sometimes"]).is_err());
     }
 
     #[test]
-    fn jobs_flag_parses_both_spellings() {
-        // 同一个选项的两个写法都要能解析，且解析成同一个字段。
-        let long = Cli::try_parse_from(["rcca", "src", "dst", "--jobs", "8"]).unwrap();
-        assert_eq!(long.jobs, 8);
-        let short = Cli::try_parse_from(["rcca", "src", "dst", "-j", "4"]).unwrap();
-        assert_eq!(short.jobs, 4);
-    }
-
-    #[test]
-    fn jobs_rejects_zero_and_garbage() {
-        // 0 由 parse_jobs 拒绝，非数字由 usize 的 parse 拒绝，两条路径都要覆盖。
-        assert!(Cli::try_parse_from(["rcca", "src", "dst", "-j", "0"]).is_err());
-        assert!(Cli::try_parse_from(["rcca", "src", "dst", "-j", "many"]).is_err());
-    }
-
-    #[test]
-    fn jobs_is_capped() {
-        // 每个工作线程各持一块 1 MiB 缓冲区，因此上限必须写死并被拒绝，而不是悄悄夹紧。
-        assert!(Cli::try_parse_from(["rcca", "src", "dst", "-j", "64"]).is_ok());
-        assert!(Cli::try_parse_from(["rcca", "src", "dst", "-j", "65"]).is_err());
-        assert!(Cli::try_parse_from(["rcca", "src", "dst", "-j", "100000"]).is_err());
-    }
-
-    #[test]
     fn conflicting_flags_rejected() {
-        // 由 conflicts_with 声明的互斥关系在解析阶段生效，不会留到业务代码里。
         assert!(Cli::try_parse_from(["rcca", "src", "dst", "--quiet", "--verbose"]).is_err());
     }
 
     #[test]
-    fn removed_engine_flags_are_rejected() {
-        // 旧版本手写引擎的选项已删除，这里确认它们不会再被悄悄接受：
-        // 未知选项会被 clap 报错，用户因此不会误以为参数生效了。
+    fn removed_flags_are_rejected() {
+        assert!(Cli::try_parse_from(["rcca", "src", "dst", "-j", "4"]).is_err());
+        assert!(Cli::try_parse_from(["rcca", "src", "dst", "--jobs", "2"]).is_err());
         assert!(Cli::try_parse_from(["rcca", "src", "dst", "--chunk", "4M"]).is_err());
         assert!(Cli::try_parse_from(["rcca", "src", "dst", "--serial-io"]).is_err());
         assert!(Cli::try_parse_from(["rcca", "src", "dst", "--no-fsync"]).is_err());

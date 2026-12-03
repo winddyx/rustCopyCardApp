@@ -1,26 +1,15 @@
-//! 校验阶段：对每个文件分别哈希源与目标，比较 XXH64 摘要。
+//! 校验阶段：逐文件对源与目标同时（双端并发）计算 XXH64 摘要并比对。
 //!
-//! 这个循环沿用复制时相同的 `-j` 参数：`jobs > 1` 时同时校验多个文件，
-//! 这样源端读取和目标端读取可以重叠。结果按文件逐个收集，最后按清单顺序输出，
-//! 因此输出不取决于哪个工作线程先完成任务。
+//! 仅按单文件串行调度（job=1），避免多文件并发对存储卡造成随机寻道抖动；
+//! 对单个文件则在 `std::thread::scope` 内同时开启源端与目标端两条读取流水线。
 
-// 这里用线程而不是异步任务，是因为工作量集中在阻塞式文件读取上：
-// 每个线程各自持有一块缓冲区顺序读文件，逻辑简单且不依赖运行时调度。
-
-// `fs`/`File` 用于元数据与打开文件；`io` 提供 `Result` 与 `ErrorKind`，`Read` 是读取 trait。
 use std::fs::{self, File};
 use std::io::{self, Read};
-// 路径只用借用形式，不需要拥有所有权。
 use std::path::Path;
-// 原子计数器用 `Relaxed` 内存序即可。
 use std::sync::atomic::Ordering;
-// 结果槽位需要互斥访问，因此引入 `Mutex`。
-use std::sync::Mutex;
 
-// 流式 XXH64 哈希器，可以分块 `update` 后 `digest`。
 use xxhash_rust::xxh64::Xxh64;
 
-// 失败文件的隔离路径规则、清单条目类型、共享统计。
 use crate::paths::bad_rel_path;
 use crate::scan::Entry;
 use crate::stats::Stats;
@@ -46,14 +35,14 @@ pub struct VerifyReport {
 /// 校验选项，由命令行参数映射而来。
 #[derive(Debug, Clone)]
 pub struct Options {
-    // 每次读取的块大小，也决定每个工作线程的缓冲区大小。
+    // 每次读取的块大小，也决定源端与目标端各自的缓冲区大小。
     pub chunk: usize,
     // 是否把坏文件改名隔离而不是删除。
     pub keep_bad: bool,
     // 是否绕过页缓存读取（`--verify-no-cache`）。
     pub no_cache: bool,
-    /// 同时校验的文件数，1 表示串行。
-    pub jobs: usize,
+    // 遇到首个校验失败时立即停止后续文件校验（`--fail-fast`）。
+    pub fail_fast: bool,
 }
 
 /// 计算文件的 XXH64（种子为 0），不上报进度。
@@ -128,11 +117,12 @@ fn disable_read_cache(file: &File) {
     }
 }
 
-// Linux 上能力更弱的等价实现：只能"建议"内核丢弃已缓存的数据。
+// Linux 上先 fdatasync 落盘再建议内核丢弃页缓存：
+// POSIX_FADV_DONTNEED 只会驱逐干净页，刚写完的脏页若不先刷盘仍会从内存缓存读回。
 #[cfg(target_os = "linux")]
 fn disable_read_cache(file: &File) {
     use std::os::fd::AsRawFd;
-    // POSIX_FADV_DONTNEED 提示内核这段数据用完即可丢弃，效果类似绕过页缓存。
+    let _ = file.sync_data();
     unsafe {
         libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
     }
@@ -141,6 +131,21 @@ fn disable_read_cache(file: &File) {
 // 其他平台没有可用的手段，保留空实现让调用点无需 `#[cfg]`。
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn disable_read_cache(_file: &File) {}
+
+/// Windows 上只读属性文件无法直接 `remove_file` 或被 `rename` 覆盖，操作前先清除只读位。
+#[cfg(windows)]
+fn clear_readonly(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_readonly(_path: &Path) {}
 
 /// 单个文件的校验结果，先存起来，等全部结束后再按顺序组装报告。
 ///
@@ -156,116 +161,76 @@ enum Outcome {
     Failed(String),
 }
 
-/// 按清单逐项校验目标文件，`jobs > 1` 时并发执行。
+/// 按清单逐项校验目标文件（job=1 串行调度，单文件内源与目标双向同时读取哈希）。
 pub fn run(
-    // 待校验的文件清单，顺序决定最终报告顺序。
     files: &[Entry],
-    // 源根目录。
     source: &Path,
-    // 目标根目录。
     target: &Path,
-    // 校验选项。
     opts: &Options,
-    // 共享统计，用于进度行与取消标志。
     stats: &Stats,
 ) -> VerifyReport {
-    // 线程数不超过文件数，避免起一堆空转线程；`max(1)` 保证清单为空时也至少是 1。
-    let jobs = opts.jobs.max(1).min(files.len().max(1));
-    // 结果按清单下标存放，`None` 表示该位置还没被处理。用 `Mutex` 保护整个向量，
-    // 因为多个线程会写不同位置，凭"下标不同"推理安全性对编译器来说不够。
-    // 每个槽位是"结果 + 该文件是否真的被读过"的字节数，后者用于 `checked_bytes`。
-    let outcomes: Mutex<Vec<Option<(Outcome, u64)>>> =
-        Mutex::new((0..files.len()).map(|_| None).collect());
-    // 共享的任务游标：每个线程用 `fetch_add` 原子地领取下一个下标，天然实现负载均衡。
-    let cursor = std::sync::atomic::AtomicUsize::new(0);
-
-    // `thread::scope` 是标准库的作用域线程：线程借用 `files`、`source` 等局部数据，
-    // 作用域结束前会 join 全部线程，因此这些引用不需要 `'static` 或 `Arc`。
-    std::thread::scope(|scope| {
-        // `_` 表示循环变量本身用不到，只需要重复 `jobs` 次。
-        for _ in 0..jobs {
-            // 闭包借用外层变量（`cursor`、`outcomes`、`files` 等），
-            // 作用域线程允许这种借用，只要线程不活过作用域。
-            scope.spawn(|| {
-                // 每个工作线程保留自己的读缓冲区，避免加锁共享。
-                let mut buffer = vec![0u8; opts.chunk];
-                loop {
-                    // `fetch_add` 返回增加前的值，因此每个下标只会被一个线程拿到。
-                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
-                    // let-else 语法：`files.get` 返回 `Option`，取不到就跳出循环。
-                    let Some(entry) = files.get(pos) else {
-                        break;
-                    };
-                    // 用户中断时尽快收工；已经处理过的结果仍然会汇报。
-                    if stats.stop_requested() {
-                        break;
-                    }
-                    // 真正处理一个文件；缓冲区按引用传入，避免每轮重新分配。
-                    let outcome = verify_one(entry, source, target, opts, stats, &mut buffer);
-                    // 结果写回自己占用的下标；锁中毒时丢弃这次结果。
-                    if let Ok(mut slots) = outcomes.lock() {
-                        slots[pos] = Some(outcome);
-                    }
-                }
-            });
-        }
-        // 作用域结束时自动 join，`run` 因此不会提前返回。
-    });
-
-    // 汇总成对外报告。
     let mut report = VerifyReport::default();
-    // `into_inner` 消费 `Mutex` 取出向量。`thread::scope` 会把工作线程的 panic 重新抛出，
-    // 因此走到这里时锁不会中毒；`Err` 分支只是防备，取回内部数据继续汇总，不丢结果。
-    let collected = outcomes
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for slot in collected.into_iter().flatten() {
-        // 槽位里带着"该文件是否真的被读过"的字节数：只有读过才计入 `checked_bytes`。
-        let (outcome, checked_bytes) = slot;
+    let mut src_buf = vec![0u8; opts.chunk];
+    let mut dst_buf = vec![0u8; opts.chunk];
+
+    for entry in files {
+        if stats.stop_requested() {
+            break;
+        }
+        let (outcome, checked_bytes) = verify_one(
+            entry,
+            source,
+            target,
+            opts,
+            stats,
+            &mut src_buf,
+            &mut dst_buf,
+        );
         report.checked_bytes += checked_bytes;
-        // 四种结果分别累加到不同字段，报告因此能分开说明问题性质。
-        match outcome {
-            Outcome::Matched => report.matched += 1,
-            Outcome::Missing(message) => report.missing.push(message),
-            Outcome::Mismatch(message) => report.mismatched.push(message),
-            Outcome::Failed(message) => report.errors.push(message),
+        let failed = match outcome {
+            Outcome::Matched => {
+                report.matched += 1;
+                false
+            }
+            Outcome::Missing(message) => {
+                report.missing.push(message);
+                true
+            }
+            Outcome::Mismatch(message) => {
+                report.mismatched.push(message);
+                true
+            }
+            Outcome::Failed(message) => {
+                report.errors.push(message);
+                true
+            }
+        };
+        if failed && opts.fail_fast {
+            break;
         }
     }
-    // 返回值即最终报告。
     report
 }
 
-/// 校验单个文件，返回结果以及"该文件是否真的被读过"的字节数。
-///
-/// 第二个返回值用于汇总里的 `checked_bytes`：目标缺失、源文件在扫描后变动、
-/// 目标无法检查等情况下一个字节都没读，不能计入"已检查字节"。
-/// 所有失败都以 `Outcome` 返回，不向外抛错误，
-/// 这样一次运行可以汇报全部问题而不是在第一个问题上中断。
+/// 校验单个文件：在 `std::thread::scope` 内同时读取源与目标并计算 XXH64，
+/// 返回结果以及"该文件是否真的被读过"的字节数。
 fn verify_one(
-    // 清单条目：相对路径、预期大小与修改时间。
     entry: &Entry,
     source: &Path,
     target: &Path,
     opts: &Options,
     stats: &Stats,
-    // 复用的读缓冲区。
-    buffer: &mut [u8],
+    src_buf: &mut [u8],
+    dst_buf: &mut [u8],
 ) -> (Outcome, u64) {
-    // 相对路径的显示形式，用于拼错误信息。
     let rel = entry.rel.display();
-    // 进度行只显示文件名，不显示完整路径。
     stats.set_current(entry.rel.file_name().to_string_lossy().into_owned());
-    // 由相对路径还原出源端与目标端的绝对路径。
     let src = source.join(entry.rel.as_path());
     let dst = target.join(entry.rel.as_path());
 
-    // 目标必须是常规文件，且必须在打开之前判掉：`metadata` 会跟随符号链接，
-    // 于是"目标是指向源的链接"会把内容读成与源一致，把没复制报成已验证；
-    // 目标若是管道，`File::open` 会永久阻塞。这两种情况都不能进哈希环节。
+    // 目标必须是常规文件，且必须在打开之前判掉，避免跟随符号链接或阻塞在 FIFO 上。
     match fs::symlink_metadata(&dst) {
-        // 常规文件：继续后面的校验。
         Ok(meta) if meta.is_file() => {}
-        // 其余类型（链接、目录、管道、设备）都不算复制成功。
         Ok(meta) => {
             return (
                 Outcome::Failed(format!(
@@ -275,9 +240,7 @@ fn verify_one(
                 0,
             )
         }
-        // 目标不存在是另一种问题，单独归类。
         Err(err) if err.kind() == io::ErrorKind::NotFound => return (Outcome::Missing(rel), 0),
-        // 其余读取失败（权限等）不能被误报成"复制没有发生"。
         Err(err) => {
             return (
                 Outcome::Failed(format!("{rel}: cannot inspect target: {err}")),
@@ -286,7 +249,6 @@ fn verify_one(
         }
     }
 
-    // 源侧同样只接受常规文件：清单只收常规文件，扫描后被换成链接或管道就不该再读。
     if let Ok(meta) = fs::symlink_metadata(&src) {
         if !meta.is_file() {
             return (
@@ -299,47 +261,46 @@ fn verify_one(
         }
     }
 
-    // 源文件在扫描之后又变动过，就没有可比较的基准；此时按哈希结果行事可能
-    // 删掉唯一一份好数据，所以先拒绝处理。
     if let Some(issue) = stability_issue(source, entry) {
         return (Outcome::Failed(format!("{rel}: {}", issue.describe())), 0);
     }
 
-    // 读源并哈希，读到的字节数会累加到统计里。
-    let src_hash = hash_counted(&src, buffer, opts, stats);
-    // 源读成功说明这个文件确实参与了校验：计入"已检查字节"（两侧都读，只算一次大小）。
+    // 双向同时校验：源端在作用域子线程读取哈希，目标端在当前线程读取哈希。
+    let (src_hash, dst_hash) = std::thread::scope(|scope| {
+        let src_handle = scope.spawn(|| hash_counted(&src, src_buf, opts, stats));
+        let dst_res = hash_counted(&dst, dst_buf, opts, stats);
+        let src_res = match src_handle.join() {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::other("source hash worker panicked")),
+        };
+        (src_res, dst_res)
+    });
+
     let checked_bytes = if src_hash.is_ok() { entry.size } else { 0 };
-    // 读完源之后、读目标之前再核对一次，覆盖"哈希期间源被改写"的情况。
+    // 哈希结束后再核对一次源文件稳定性，防止哈希期间源被改写而误删目标。
     if let Some(issue) = stability_issue(source, entry) {
         return (
             Outcome::Failed(format!("{rel}: {}", issue.describe())),
             checked_bytes,
         );
     }
-    // 再读目标并哈希。
-    let dst_hash = hash_counted(&dst, buffer, opts, stats);
 
-    // 元组匹配加上守卫条件，把"两侧都成功且相等"和其他情况一次列全。
-    // `(Err(err), _) | (_, Err(err))` 是 or 模式：两种写法共用同一个分支体，
-    // 并且两边绑定的变量名与类型必须一致。
     let outcome = match (src_hash, dst_hash) {
-        // 守卫 `if a == b` 在同一分支内再加一个条件，不成立时会继续尝试后面的分支。
         (Ok(a), Ok(b)) if a == b => Outcome::Matched,
         (Ok(a), Ok(b)) => {
-            // `{a:016X}` 表示按十六进制大写输出并补足 16 位，方便人工比对。
             let mut message = format!("{rel}: hash mismatch (source {a:016X}, target {b:016X})");
             if opts.keep_bad {
-                // 保留坏文件：改名隔离而不是删除。
                 let bad = target.join(bad_rel_path(entry.rel.as_path()));
+                clear_readonly(&dst);
+                clear_readonly(&bad);
                 match fs::rename(&dst, &bad) {
-                    // `push_str` 在消息后追加说明，不额外分配新字符串。
                     Ok(()) => message.push_str(", quarantined as .badhash"),
                     Err(err) => {
                         message.push_str(&format!(", quarantine failed: {err}"));
                     }
                 }
             } else {
-                // 默认行为是删除：最终留在目标里的文件名意味着"已校验通过"。
+                clear_readonly(&dst);
                 match fs::remove_file(&dst) {
                     Ok(()) => message.push_str(", target file deleted"),
                     Err(err) => message.push_str(&format!(", delete failed: {err}")),
@@ -347,11 +308,9 @@ fn verify_one(
             }
             Outcome::Mismatch(message)
         }
-        // 任一侧读取失败都归为 `Failed`；`_` 表示另一侧的结果无关紧要。
         (Err(err), _) | (_, Err(err)) => Outcome::Failed(format!("{rel}: read failed: {err}")),
     };
 
-    // 结果与"是否真的读过"一起返回，调用方据此累计 `checked_bytes`。
     (outcome, checked_bytes)
 }
 
@@ -403,7 +362,7 @@ mod tests {
             chunk: 4096,
             keep_bad: false,
             no_cache: false,
-            jobs: 1,
+            fail_fast: false,
         }
     }
 
@@ -504,71 +463,61 @@ mod tests {
     }
 
     #[test]
-    fn parallel_verification_matches_the_serial_result() {
+    fn two_way_simultaneous_verification_detects_all_matches_and_mismatches() {
         let (src, dst) = fixture(12, 3);
-
-        // 先用串行选项跑一遍。
         let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
-        let serial = run(
+        let stats = Stats::new();
+        let report = run(
             &manifest.files,
             src.path(),
             dst.path(),
             &base_options(),
-            &Stats::new(),
+            &stats,
         );
+        assert_eq!(report.matched, 12);
+        assert_eq!(report.mismatched.len(), 3);
+        assert_eq!(report.missing.len(), 0);
+        assert_eq!(report.errors.len(), 0);
+        // 12 matched files (4B src + 4B dst) + 3 mismatched files (4B src + 5B dst) = 123 bytes read.
+        assert_eq!(stats.hashed_bytes.load(Ordering::Relaxed), 12 * 8 + 3 * 9);
+    }
 
-        // 串行那一次已经删掉了不一致的目标文件，所以重新造一份数据给并发版本用。
-        let (src2, dst2) = fixture(12, 3);
-        let manifest2 = crate::scan::scan(src2.path(), dst2.path()).unwrap();
-        let parallel = run(
-            &manifest2.files,
-            src2.path(),
-            dst2.path(),
+    #[test]
+    fn fail_fast_stops_after_first_verification_failure() {
+        let (src, dst) = fixture(0, 3);
+        let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
+        let report = run(
+            &manifest.files,
+            src.path(),
+            dst.path(),
             &Options {
-                jobs: 4,
+                fail_fast: true,
                 ..base_options()
             },
             &Stats::new(),
         );
-
-        // 两种并发度的结果必须完全一致。
-        assert_eq!(serial.matched, parallel.matched);
-        assert_eq!(serial.mismatched.len(), parallel.mismatched.len());
-        assert_eq!(serial.missing.len(), parallel.missing.len());
-        assert_eq!(serial.errors.len(), parallel.errors.len());
-        // 同时确认这份数据本身的预期结果，避免"两边都错成一样"。
-        assert_eq!(parallel.matched, 12);
-        assert_eq!(parallel.mismatched.len(), 3);
+        assert_eq!(report.mismatched.len(), 1);
     }
 
     #[test]
     fn mismatches_are_reported_in_manifest_order() {
         let (src, dst) = fixture(4, 6);
         let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
-        // 用 8 个线程制造乱序完成的条件。
         let report = run(
             &manifest.files,
             src.path(),
             dst.path(),
-            &Options {
-                jobs: 8,
-                ..base_options()
-            },
+            &base_options(),
             &Stats::new(),
         );
-        // 每条消息形如 "路径: 原因"，这里只取冒号前的路径部分。
         let names: Vec<&str> = report
             .mismatched
             .iter()
             .map(|m| m.split(':').next().unwrap())
             .collect();
-        // 复制一份排序后比较：相等说明原顺序本来就是升序。
         let mut sorted = names.clone();
         sorted.sort();
-        assert_eq!(
-            names, sorted,
-            "output order must not depend on worker order"
-        );
+        assert_eq!(names, sorted, "output order must follow manifest order");
     }
 
     #[test]
@@ -686,23 +635,5 @@ mod tests {
             "{:?}",
             report.errors
         );
-    }
-
-    #[test]
-    fn jobs_greater_than_file_count_is_fine() {
-        let (src, dst) = fixture(3, 0);
-        let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
-        let report = run(
-            &manifest.files,
-            src.path(),
-            dst.path(),
-            &Options {
-                jobs: 16,
-                ..base_options()
-            },
-            &Stats::new(),
-        );
-        // 线程数被压到文件数，多余的空线程不会被创建。
-        assert_eq!(report.matched, 3);
     }
 }

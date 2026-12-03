@@ -20,7 +20,7 @@ pub enum Error {
     Usage(String),
     // 前置检查失败：磁盘空间不足、目标不可写、清单冲突等。载荷同样是 `String` 详情。
     Preflight(String),
-    // 复制阶段失败，包括 sy 引擎返回的错误。它在 `main` 里对应退出码 1。
+    // 复制阶段失败，包括内嵌 `oc-rsync` 引擎返回的错误。它在 `main` 里对应退出码 1。
     Copy(String),
 }
 

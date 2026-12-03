@@ -205,6 +205,17 @@ impl Live {
         (Self { stop, handle }, state)
     }
 
+    /// 在进度行存活期间向 stderr 输出一条独立提示：先清空当前原地进度行再换行写入，
+    /// 避免提示文本与未换行的进度行交错。
+    pub fn println(&self, message: &str) {
+        let mut out = io::stderr().lock();
+        if self.handle.is_some() {
+            let _ = write!(out, "\r\x1b[2K");
+        }
+        let _ = writeln!(out, "{message}");
+        let _ = out.flush();
+    }
+
     /// 停止刷新并在打印汇总之前清除这一行。
     pub fn finish(&mut self) {
         // 先置停止标志，让线程在下一轮检查时退出。

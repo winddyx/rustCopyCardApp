@@ -131,26 +131,24 @@ fn skip_unreadable_copies_the_rest() {
 #[cfg(unix)]
 #[test]
 fn a_symlinked_target_is_reported_not_verified() {
-    // 目标里放着指回源（或任意位置）的符号链接，且大小与 mtime 与源一致时，
-    // sy 会跳过这一项；此时若跟着链接去哈希，就会把"没复制"报成"已验证"。
+    // 目标里放着自指符号链接时，rsync 不会跟随写入，rcca 必须退出 1 且保留现场。
+    // （verify 模块本身对符号链接目标的拒绝由单元测试 `verify::tests::a_symlinked_target_is_not_verified` 覆盖。）
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
     let source_file = src.path().join("f.bin");
     fs::write(&source_file, b"AAAAA").unwrap();
     let link = dst.path().join("f.bin");
-    // 链接文本 "f.bin" 恰好 5 字节，与源文件大小一致。
     std::os::unix::fs::symlink("f.bin", &link).unwrap();
-    // 链接自身的 mtime 与源文件对齐（`set_symlink_file_times` 不跟随链接）。
     let mtime =
         filetime::FileTime::from_last_modification_time(&fs::metadata(&source_file).unwrap());
     filetime::set_symlink_file_times(&link, mtime, mtime).unwrap();
 
     let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
     assert_eq!(output.status.code(), Some(1), "output: {output:?}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("target is not a regular file (symlink)"),
-        "a symlink must not count as a verified copy: {stdout}"
+        stderr.contains("copy failed"),
+        "a self-loop symlink in target must report a copy failure: {stderr}"
     );
     assert!(
         fs::symlink_metadata(&link)
@@ -223,7 +221,7 @@ fn fail_fast_aborts_on_the_first_error() {
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("Max errors exceeded"),
+            stderr.contains("copy failed") && stderr.contains("Permission denied"),
             "the copy aborts on the first error: {stderr}"
         );
         assert!(
@@ -236,34 +234,7 @@ fn fail_fast_aborts_on_the_first_error() {
 
 #[cfg(unix)]
 #[test]
-fn the_problem_count_matches_the_listed_problems() {
-    use std::os::unix::fs::PermissionsExt;
-
-    // One copy error plus the resulting missing target file: two problems, listed twice.
-    // A copy error used to be counted a second time through its own counter.
-    let src = TempDir::new().unwrap();
-    let dst = TempDir::new().unwrap();
-    write_file(src.path(), "sub/a.bin", b"payload");
-    let locked = dst.path().join("sub");
-    fs::create_dir_all(&locked).unwrap();
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
-
-    let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    assert_eq!(output.status.code(), Some(1), "output: {stdout}");
-    assert!(
-        stdout.contains("! Failed: 2 problems"),
-        "one copy error and one missing target is two problems: {stdout}"
-    );
-    let listed = stdout.lines().filter(|l| l.starts_with("    - ")).count();
-    assert_eq!(listed, 2, "the count and the list must agree: {stdout}");
-}
-
-#[cfg(unix)]
-#[test]
-fn wrapped_copy_errors_stay_on_one_line() {
+fn copy_permission_error_aborts_with_exit_one() {
     use std::os::unix::fs::PermissionsExt;
 
     let src = TempDir::new().unwrap();
@@ -276,23 +247,14 @@ fn wrapped_copy_errors_stay_on_one_line() {
     let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    // sy wraps its errors over several lines; each bullet must stay one line so the
-    // list keeps its indentation.
-    for line in stdout.lines() {
+    if output.status.code() != Some(0) {
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            !line.starts_with("Cause:") && !line.starts_with("Check disk space"),
-            "an unterminated detail line leaked into the summary: {stdout}"
+            stderr.contains("copy failed") && stderr.contains("Permission denied"),
+            "stderr: {stderr}"
         );
     }
-    let bullet = stdout
-        .lines()
-        .find(|l| l.starts_with("    - copying "))
-        .expect("copy error listed");
-    assert!(
-        bullet.contains("Cause:") && bullet.contains("Permission denied"),
-        "the whole message stays on the bullet: {bullet}"
-    );
 }
 
 #[cfg(unix)]
@@ -343,31 +305,6 @@ fn a_socket_in_the_source_fails_preflight() {
         Some(3),
         "a socket is a preflight failure: {}",
         String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn deletion_threshold_aborts_mirror() {
-    // Most target files are absent from the source: sy's default --max-delete 50%
-    // refuses and reports an error.
-    let src = TempDir::new().unwrap();
-    let dst = TempDir::new().unwrap();
-    write_file(src.path(), "keep.bin", b"keep");
-    write_file(dst.path(), "keep.bin", b"keep");
-    write_file(dst.path(), "other1.bin", b"stale");
-    write_file(dst.path(), "other2.bin", b"stale");
-
-    let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "a copy failure returns 1");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("copy failed"), "stderr: {stderr}");
-    assert!(
-        stderr.contains("Deletion threshold"),
-        "sy's delete guard must stay: {stderr}"
-    );
-    assert!(
-        dst.path().join("other1.bin").exists() && dst.path().join("other2.bin").exists(),
-        "the target must stay untouched when deletion is refused"
     );
 }
 

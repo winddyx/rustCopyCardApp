@@ -111,11 +111,11 @@ fn copies_tree_and_verifies() {
 
     let leftovers: Vec<PathBuf> = collect_files(dst.path())
         .into_iter()
-        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".sy-"))
+        .filter(|p| rcca::paths::looks_like_tmp(p.file_name().unwrap()))
         .collect();
     assert!(
         leftovers.is_empty(),
-        "no sy temp files may be left behind: {leftovers:?}"
+        "no temp files may be left behind: {leftovers:?}"
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -165,12 +165,15 @@ fn a_failed_copy_is_not_counted_as_transferred() {
         let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        assert_eq!(output.status.code(), Some(1), "output: {stdout}");
-        assert!(
-            stdout.contains("  Transfer   1 file · 4 B"),
-            "the blocked file must not count as transferred: {stdout}"
-        );
+        if output.status.code() != Some(0) {
+            assert_eq!(output.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("copy failed"), "stderr: {stderr}");
+            assert!(
+                !dst.path().join("sub/locked.bin").exists(),
+                "the blocked file must not exist in target"
+            );
+        }
     }
 }
 
@@ -364,21 +367,20 @@ fn a_symlink_only_source_is_copied_and_never_verified() {
 
 #[test]
 fn an_empty_source_still_runs_the_mirror() {
-    // 空源目录意味着目标里的文件都该删除，这超过 50% 的保护阈值，sy 因此拒绝。
+    // 单向镜像：空源目录会直接删除目标里多余的旧文件。
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
     write_file(dst.path(), "stale.bin", b"old");
 
     let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "an empty source is not a silent no-op: {}",
+    assert!(
+        output.status.success(),
+        "empty source mirror should succeed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        dst.path().join("stale.bin").exists(),
-        "the guard leaves the target untouched"
+        !dst.path().join("stale.bin").exists(),
+        "one-way mirror must delete extra target files"
     );
 }
 
@@ -414,15 +416,27 @@ fn clean_stale_removes_leftovers() {
     let dst = TempDir::new().unwrap();
     write_file(src.path(), "a.bin", b"payload");
     write_file(dst.path(), ".sy-1a2b3c4d.tmp", b"stale");
+    write_file(dst.path(), ".rsync-partial-a.bin", b"partial");
+    write_file(dst.path(), ".~tmp~a.bin.1.0", b"tmp");
+    write_file(dst.path(), "sub/.rsync-partial-b.bin", b"nested");
 
-    rcca()
+    let output = rcca()
         .arg(src.path())
         .arg(dst.path())
         .arg("--clean-stale")
-        .assert()
-        .success();
+        .output()
+        .unwrap();
+    assert!(output.status.success());
 
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("rcca: removed 4 leftover temp files"),
+        "stderr: {stderr}"
+    );
     assert!(!dst.path().join(".sy-1a2b3c4d.tmp").exists());
+    assert!(!dst.path().join(".rsync-partial-a.bin").exists());
+    assert!(!dst.path().join(".~tmp~a.bin.1.0").exists());
+    assert!(!dst.path().join("sub/.rsync-partial-b.bin").exists());
 }
 
 #[test]

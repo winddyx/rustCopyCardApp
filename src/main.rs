@@ -1,4 +1,4 @@
-//! rcca 的入口：前置检查与遍历，经内嵌 sy 引擎复制，再做 rcca 自己的校验，
+//! rcca 的入口：前置检查与遍历，经内嵌 `oc-rsync` 引擎复制，再做 rcca 核心的双向 XXH64 校验，
 //! 最后把结果映射成退出码。
 
 // 标准库：集合、文件操作、路径借用与拥有、原子内存序、共享所有权、计时器。
@@ -18,7 +18,7 @@ use clap::Parser;
 use rcca::cli::Cli;
 // `Options as EngineOptions` 起了别名：本文件后面还有一个 `verify::Options`，
 // 重名时用别名能避免写全路径。
-use rcca::engine::{self, Options as EngineOptions};
+use rcca::engine::{self, Observers, Options as EngineOptions};
 use rcca::error::{Error, Result};
 use rcca::paths;
 use rcca::report::{self, Summary};
@@ -54,7 +54,7 @@ fn main() {
 fn run(cli: Cli) -> Result<i32> {
     // 计时从函数入口开始，覆盖扫描、复制、校验三个阶段。
     let started = Instant::now();
-    // `Arc<Stats>` 让主流程、进度线程、sy 的复制回调共用同一份统计。
+    // `Arc<Stats>` 让主流程、进度线程、复制回调共用同一份统计。
     // `Arc` 是原子引用计数，可以被多个线程同时持有（`Rc` 不能跨线程）。
     let stats = Arc::new(if cli.verbose {
         Stats::verbose()
@@ -65,10 +65,6 @@ fn run(cli: Cli) -> Result<i32> {
     let style = ui::Style {
         color: ui::color_enabled(cli.color),
     };
-    // 唯一的可见进度：阶段、整体百分比、已完成/总量和当前文件。
-    // 返回两个对象：`live` 负责停止刷新，`view` 供本函数更新数值。
-    // 三个参数：共享统计、是否绘制、绘制样式。`live` 需要 `mut` 才能调用 `finish`。
-    let (mut live, view) = Live::start(Arc::clone(&stats), ui::interactive(cli.quiet), style);
 
     // ---------- 阶段 1：参数与卷的前置检查 ----------
     // `canonicalize` 把路径转成绝对路径并解析符号链接与 `.`/`..`，
@@ -160,9 +156,17 @@ fn run(cli: Cli) -> Result<i32> {
                  the space check is skipped"
             );
         }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        if cli.verify_no_cache {
+            eprintln!(
+                "rcca: warning: --verify-no-cache is not supported on this platform and will be ignored"
+            );
+        }
     }
 
     // ---------- 阶段 2：遍历源目录，检查目标 ----------
+    // 在 preflight 警告打印完毕后再启动单行进度线程，避免 stderr 上的提示文本与进度行交错。
+    let (mut live, view) = Live::start(Arc::clone(&stats), ui::interactive(cli.quiet), style);
     // 传入闭包把扫描进度接到进度行上；`|files|` 借用外层的 `view`。
     // `&mut` 是因为回调参数的类型是 `&mut dyn FnMut(usize)`，闭包要能被反复调用。
     let mut manifest =
@@ -187,25 +191,20 @@ fn run(cli: Cli) -> Result<i32> {
         )));
     }
 
-    // sy 会复制符号链接但 rcca 无法对其计算哈希，因此要明确提示，不能从计数里悄悄消失。
+    // oc-rsync 会复制符号链接但 rcca 无法对其计算哈希，因此要明确提示，不能从计数里悄悄消失。
     if !cli.quiet && manifest.skipped_symlinks > 0 {
-        // 单复数分开处理，让提示读起来自然。
         let (noun, verb) = if manifest.skipped_symlinks == 1 {
             ("symlink is", "was")
         } else {
             ("symlinks are", "were")
         };
-        // 元组解构后按位置插入消息，避免为两种情况各写一条 `eprintln!`。
-        eprintln!(
+        live.println(&format!(
             "rcca: {} {noun} copied but not verified ({verb} not checked)",
             manifest.skipped_symlinks
-        );
+        ));
     }
-    // 特殊文件（管道、套接字、设备节点）不能进镜像：sy 只认常规文件与符号链接，
-    // 交给它会当作普通文件去读——管道会一直阻塞、设备可能读不完（实测 mkfifo 后
-    // 运行会永久挂起）。因此这里直接拒绝，并指出第一个条目的位置。
+    // 特殊文件（管道、套接字、设备节点）不能进镜像：前置检查直接拒绝，并指出第一个条目的位置。
     if manifest.skipped_special > 0 {
-        // 只取第一个路径：出错信息需要给出可操作的线索，不需要列出全部。
         let first = manifest
             .first_special
             .as_ref()
@@ -221,37 +220,26 @@ fn run(cli: Cli) -> Result<i32> {
 
     // 逐个打开源文件确认可读；结果只包含失败项，因此列表为空即全部可读。
     let unreadable = scan::probe_readable(&source, &manifest.files);
-    // 被 preflight 跳过的文件在目标侧的路径。sy 自己扫描源，无法被告知跳过这些文件，
-    // 因此它仍会尝试复制并失败；那些错误与这里的记录是同一个问题，合并时要去重。
-    let mut skipped_dests: HashSet<PathBuf> = HashSet::new();
     if !unreadable.is_empty() {
         if cli.skip_unreadable {
-            // 用 `HashSet<&RelPath>` 做集合查表：元素是引用，因此不复制路径本身，
-            // 其生命周期受 `unreadable` 的约束，正好覆盖下面 `retain` 的范围。
             let bad: HashSet<&paths::RelPath> = unreadable.iter().map(|(rel, _)| rel).collect();
-            // `retain` 原地删除不满足条件的元素，闭包拿到的是 `&Entry`。
             manifest.files.retain(|entry| !bad.contains(&entry.rel));
-            // 清单变了，总字节数必须重算，否则进度分母会偏大。
             manifest.total_bytes = manifest.files.iter().map(|e| e.size).sum();
-            // 被跳过的文件也要计入统计与失败样例，让汇总里能看到它们。
             for (rel, err) in &unreadable {
                 stats.files_skipped.fetch_add(1, Ordering::Relaxed);
-                skipped_dests.insert(target_root.join(rel.as_path()));
                 stats.note_failure(format!("skipping unreadable file {}: {err}", rel.display()));
             }
             if !cli.quiet {
-                eprintln!(
+                live.println(&format!(
                     "rcca: skipped {} unreadable file{}",
                     unreadable.len(),
                     plural(unreadable.len())
-                );
+                ));
             }
         } else {
-            // 默认策略：源有读不了的文件就整体拒绝，避免复制出残缺的目标。
             return Err(Error::preflight(format!(
                 "{} source files are unreadable (use --skip-unreadable to skip them), first: {}",
                 unreadable.len(),
-                // `(RelPath, String)` 元组用 `.0` 取路径部分。
                 unreadable[0].0.display()
             )));
         }
@@ -285,71 +273,61 @@ fn run(cli: Cli) -> Result<i32> {
         }
     }
 
-    // 这里刻意没有"清单为空就早退"的分支：清单为空也照常跑一遍 sy，因为它还要建立空目录、
-    // 复制符号链接、按镜像语义删除目标里多出来的文件。早退会让"空源目录"变成一次静默的
-    // 空操作：目标里的旧文件既不被删除，退出码也报成功，与镜像语义和 README 的说明都矛盾。
-    // 校验阶段随后自然什么也不做（清单为空，0/0 passed）。
+    // 这里刻意没有"清单为空就早退"的分支：清单为空也照常跑一遍 oc-rsync，因为它还要建立空目录、
+    // 复制符号链接、按镜像语义删除目标里多出来的文件。
 
-    // ---------- 阶段 3：经内嵌 sy 引擎复制 ----------
+    // ---------- 阶段 3：经内嵌 `oc-rsync` 拷贝引擎复制 ----------
     // 总数拿到后才能计算百分比，因此在这一步才告诉进度行。
     view.set_total(manifest.total_bytes);
     view.set_phase(Phase::Copy);
 
+    // 统一以 `/` 拼接相对路径片段，保证 Windows 上子目录排除规则也能被 oc-rsync 正确匹配。
+    let skipped_rels: Vec<String> = unreadable
+        .iter()
+        .map(|(rel, _)| {
+            rel.as_path()
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect();
     let engine_opts = EngineOptions {
         // 镜像语义固定开启，命令行不提供关闭的开关。
         delete: true,
-        jobs: cli.jobs,
-        // `then_some(1)`：条件成立得到 `Some(1)`，否则是 `None`。
-        // 这样 --fail-fast 就直接变成"最多允许一个错误"。
-        max_errors: cli.fail_fast.then_some(1),
+        exclude: skipped_rels,
     };
-    {
-        // 这层花括号让回调注册代码自成一段，也让临时变量尽快离开作用域。
-        // sy 自己不打印任何东西：文件名和字节数都通过回调送达。
+    let observers = {
         let stats_for_name = Arc::clone(&stats);
-        // `move` 把克隆出来的 `Arc` 移进闭包；闭包必须满足 `'static`，
-        // 所以不能直接借用外层的 `stats`。
-        engine::set_file_observer(move |path| {
-            // 没有文件名的路径（例如根目录）就不更新显示。
-            if let Some(name) = path.file_name() {
-                // 文件名可能不是 UTF-8，`to_string_lossy()` 做有损转换，
-                // `into_owned()` 把 `Cow` 转成独立的 `String`。
-                stats_for_name.set_current(name.to_string_lossy().into_owned());
-            }
-        });
-        // 第二个回调要自己的一份 `Arc`，前一个已经被移动进上面的闭包。
         let stats_for_bytes = Arc::clone(&stats);
-        engine::set_bytes_observer(move |bytes, transferred_file| {
-            // 每完成一个任务就累加它计入的字节数。
-            stats_for_bytes
-                .copied_bytes
-                .fetch_add(bytes, Ordering::Relaxed);
-            // 只统计已完成的普通文件传输，失败的任务不计入"已传输文件数"。
-            if transferred_file {
-                stats_for_bytes.copied_files.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-    }
-    // 复制失败会作为 `Err` 直接返回（退出码 1）；单个文件的错误则收集在 `copy.errors` 里。
-    let copy = engine::copy_tree(&source, &target_root, &engine_opts)?;
-    // sy 的逐文件错误逐条并入失败列表，`note_failure` 负责计数与截断。
-    for err in &copy.errors {
-        // sy 的 `path` 是目标路径（`SyncError::path`），因此措辞写成"复制到"。
-        // preflight 已判为不可读的文件 sy 仍会尝试复制并失败，那条错误与上面的
-        // "skipping unreadable file" 是同一个问题，跳过以免同一文件被计两次。
-        if skipped_dests.contains(&err.path) {
-            continue;
+        Observers {
+            on_file: Box::new(move |path| {
+                if let Some(name) = path.file_name() {
+                    stats_for_name.set_current(name.to_string_lossy().into_owned());
+                }
+            }),
+            on_bytes: Box::new(move |bytes, transferred_file| {
+                stats_for_bytes
+                    .copied_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+                if transferred_file {
+                    stats_for_bytes.copied_files.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
         }
-        stats.note_failure(format!(
-            "copying to {}: {} ({})",
-            err.path.display(),
-            err.error,
-            err.action
-        ));
-    }
+    };
+    // 复制失败会作为 `Err` 直接返回（退出码 1）。
+    let copy = engine::copy_tree_with_observers(&source, &target_root, &engine_opts, &observers)?;
+    // 复制完成后对齐进度条的前半程字节数，使校验阶段从 50% 起步。
+    stats
+        .copied_bytes
+        .store(manifest.total_bytes, Ordering::Relaxed);
 
-    // ---------- 阶段 4：逐个文件计算哈希并比较 ----------
-    // 复制期间不拦截 Ctrl-C（由 sy 自行结束）；从这一步开始由 rcca 负责。
+    // ---------- 阶段 4：逐个文件双向同时计算哈希并比较 ----------
+    // 复制期间不拦截 Ctrl-C；从校验阶段开始由 rcca 接管优雅收尾。
     install_signal_handler(&stats);
 
     let verify_opts = verify::Options {
@@ -359,8 +337,8 @@ fn run(cli: Cli) -> Result<i32> {
         keep_bad: cli.keep_bad,
         // 是否绕过页缓存，影响"从设备真读"的严格程度。
         no_cache: cli.verify_no_cache,
-        // 与复制相同的并发度：`-j` 同时作用于两个阶段。
-        jobs: cli.jobs,
+        // 遇到首个校验失败时提前结束后续校验。
+        fail_fast: cli.fail_fast,
     };
     // 进度进入后半程（校验占另外一半）。
     view.set_phase(Phase::Verify);
@@ -403,12 +381,12 @@ fn run(cli: Cli) -> Result<i32> {
         bytes_total: manifest.total_bytes,
         // 到此为止的总耗时。
         elapsed: started.elapsed(),
-        // 下面四个计数来自 sy，包含目录条目。
+        // 下面四个计数来自内嵌 `oc-rsync` 引擎的汇总。
         created: copy.files_created,
         updated: copy.files_updated,
-        // 被跳过的文件来自两处：复制阶段的决定，以及 preflight 跳过的不可读文件。
-        skipped: copy.files_skipped + stats.files_skipped.load(Ordering::Relaxed),
-        deleted: copy.files_deleted,
+        // 被跳过的文件来自两处：复制阶段未重新传输的文件，以及 preflight 跳过的不可读文件。
+        skipped: copy.files_skipped as usize + stats.files_skipped.load(Ordering::Relaxed),
+        deleted: copy.files_deleted as usize,
         // 实际搬运的文件数与字节数来自 rcca 自己的回调统计。
         transferred_files: stats.copied_files.load(Ordering::Relaxed),
         bytes_transferred: copy.bytes_transferred,
@@ -487,9 +465,14 @@ fn resolve_target(path: &Path) -> std::io::Result<PathBuf> {
         match comp {
             // `CurDir` 没有意义，直接跳过。
             Component::CurDir => {}
-            // 根目录之上再退无可退，`pop` 会返回 false 并保持原样。
             Component::ParentDir => {
-                lexical.pop();
+                if matches!(lexical.components().next_back(), Some(Component::Normal(_))) {
+                    lexical.pop();
+                } else if !matches!(lexical.components().next_back(), Some(Component::RootDir)) {
+                    // Windows 盘符相对路径（如 `C:..\out`）在没有普通目录段时保留 `..`，
+                    // 避免退化为 `C:out`。
+                    lexical.push(Component::ParentDir.as_os_str());
+                }
             }
             // 其余片段（根、Windows 前缀、普通名字）原样拼上。
             other => lexical.push(other.as_os_str()),
@@ -594,34 +577,22 @@ fn probe_name(attempt: usize) -> String {
     }
 }
 
-/// 删除目标卷上遗留的 sy 临时文件，返回删除的数量。
+/// 删除目标卷上遗留的临时文件，返回删除的数量。
 fn clean_stale(root: &Path) -> usize {
-    // 计数器：只有确实删除成功的文件才加一。
+    use oc_rsync_engine::walk::{WalkConfig, WalkdirWalker};
+
     let mut removed = 0usize;
-    // 同样是显式栈的深度优先遍历：`pending` 里放待处理的目录。
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        // `let ... else` 读目录失败就跳过这个目录，继续处理栈里的其他目录。
-        let Ok(read) = fs::read_dir(&dir) else {
+    let walker = WalkdirWalker::new(root, WalkConfig::default().follow_symlinks(false));
+    for entry in walker.flatten() {
+        if entry.is_dir() {
             continue;
-        };
-        // `flatten()` 丢弃迭代器里 `Err` 的项，只保留成功的条目。
-        for item in read.flatten() {
-            let path = item.path();
-            // 用 `symlink_metadata` 不跟随链接：链接本身按文件处理，不当作目录展开。
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.is_dir() {
-                // 目录入栈稍后展开。
-                pending.push(path);
-            } else if paths::looks_like_tmp(&item.file_name()) && fs::remove_file(&path).is_ok() {
-                // 条件里直接做删除：只有名字像临时文件且删除成功才计数。
+        }
+        if let Some(name) = entry.file_name() {
+            if paths::looks_like_tmp(name) && fs::remove_file(entry.path()).is_ok() {
                 removed += 1;
             }
         }
     }
-    // 返回删除总数，供调用方决定是否打印提示。
     removed
 }
 
@@ -701,9 +672,15 @@ fn free_space(path: &Path) -> Option<u64> {
         if unsafe { libc::statvfs(c.as_ptr(), &mut buf) } != 0 {
             return None;
         }
-        // `f_bavail` 是当前用户可用的块数，`f_frsize` 是块大小；
-        // 两者相乘得到可用字节，`as u64` 把 C 的整数类型统一成无符号 64 位。
-        Some(buf.f_bavail as u64 * buf.f_frsize as u64)
+        let block_size = if buf.f_frsize > 0 {
+            buf.f_frsize as u64
+        } else {
+            buf.f_bsize as u64
+        };
+        if block_size == 0 {
+            return None;
+        }
+        (buf.f_bavail as u64).checked_mul(block_size)
     }
     #[cfg(not(unix))]
     {

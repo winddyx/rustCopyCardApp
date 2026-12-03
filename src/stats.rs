@@ -64,7 +64,7 @@ pub struct Stats {
     pub copied_bytes: AtomicU64,
     /// 校验阶段读到的字节。源和目标都要读，因此这个值约为文件大小的两倍。
     pub hashed_bytes: AtomicU64,
-    /// sy 实际复制的普通文件数（被跳过的文件不计）。
+    /// 实际复制的普通文件数（被跳过的文件不计）。
     pub copied_files: AtomicUsize,
     // preflight 阶段因不可读而被跳过的文件数。
     pub files_skipped: AtomicUsize,

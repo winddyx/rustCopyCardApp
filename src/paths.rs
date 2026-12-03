@@ -10,12 +10,9 @@ use std::ffi::OsString;
 // `Component` 是路径片段枚举，`Path`/`PathBuf` 分别是借用的和拥有的路径类型。
 use std::path::{Component, Path, PathBuf};
 
-/// sy 使用的临时文件前后缀：`.sy-xxxxxxxx.tmp`。
-///
-/// `pub const` 常量在编译期内联，类型标注 `&str` 会自动带上 `'static` 生命周期，
-/// 因为字符串字面量存放在二进制的只读数据段，整个进程期间都有效。
+/// 兼容旧版 sy 的临时文件前后缀：`.sy-xxxxxxxx.tmp`。
 pub const TMP_PREFIX: &str = ".sy-";
-// 与前缀配对使用，`looks_like_tmp` 同时检查两者。
+// 与前缀配对使用，`looks_like_tmp` 同时检查两者，以及 oc-rsync 的 `.rsync-partial-` / `.~tmp~` 前缀。
 pub const TMP_SUFFIX: &str = ".tmp";
 /// 校验失败的文件被改名隔离时使用的后缀。
 pub const BAD_SUFFIX: &str = ".badhash";
@@ -130,12 +127,10 @@ pub fn bad_rel_path(rel: &Path) -> PathBuf {
 /// 这里的 `&&` 与 `||` 有短路语义：左侧不成立时右侧不会被求值。
 /// 第二个分支额外检查长度，是为了不把恰好叫 `.rcptmp` 的文件误判为临时产物。
 pub fn looks_like_tmp(name: &std::ffi::OsStr) -> bool {
-    // 有损转换得到 `Cow<str>`；变量 `s` 可以直接调用 `str` 的方法。
     let s = name.to_string_lossy();
-    // 两个条件用 `||` 连接：新版 sy 的临时文件名，或旧版 rcca 的临时文件名。
-    // 第二个条件里的 `.len() > ".rcptmp".len() + 1` 要求前面至少还有一个字符，
-    // 因此文件名恰好等于 `.rcptmp` 时不会被误判。
     (s.starts_with(TMP_PREFIX) && s.ends_with(TMP_SUFFIX))
+        || s.starts_with(".~tmp~")
+        || s.starts_with(".rsync-partial-")
         || (s.starts_with('.') && s.ends_with(".rcptmp") && s.len() > ".rcptmp".len() + 1)
 }
 
@@ -168,24 +163,54 @@ pub fn nesting_problem(source: &Path, target: &Path) -> Option<String> {
     None
 }
 
+/// 按平台口径计算路径片段长度：Windows 按 UTF-16 码元计数，Unix 按字节长度计数。
+fn os_len(s: &std::ffi::OsStr) -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().count()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        s.len()
+    }
+}
+
+/// Windows 上 `fs::canonicalize` 会附带 `\\?\` 或 `\\?\UNC\` 前缀，
+/// 计算 `MAX_PATH` 时先去掉该前缀以免挤占有效长度预算。
+fn effective_root_len(root: &Path) -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = os_len(root.as_os_str());
+        let text = root.to_string_lossy();
+        if text.starts_with(r"\\?\UNC\") {
+            // `\\?\UNC\server\share` 等价于 `\\server\share`，多出 6 个码元。
+            raw.saturating_sub(6)
+        } else if text.starts_with(r"\\?\") {
+            raw.saturating_sub(4)
+        } else {
+            raw
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        os_len(root.as_os_str())
+    }
+}
+
 /// 检查目标根目录加相对路径是否超过平台的路径总长或单段长度限制。
-///
-/// `as_os_str().len()` 取的是字节长度而不是字符数，这与各平台文件系统的限制口径一致。
 pub fn path_problems(rel: &Path, target_root: &Path) -> Option<String> {
-    // 总长 = 目标根 + 分隔符(1 字节) + 相对路径；这里按最坏情况估算，宁可保守。
-    let total = target_root.as_os_str().len() + 1 + rel.as_os_str().len();
+    let total = effective_root_len(target_root) + 1 + os_len(rel.as_os_str());
     if total > path_limit() {
         return Some(format!(
             "path length {} exceeds the platform limit {}: {}",
             total,
-            // 同一个函数调用两次：它只是返回常量，没有副作用。
             path_limit(),
             target_root.join(rel).display()
         ));
     }
-    // 单独检查每一段的长度：多数文件系统单段上限是 255 字节。
     for comp in rel.components() {
-        let len = comp.as_os_str().len();
+        let len = os_len(comp.as_os_str());
         if len > 255 {
             return Some(format!(
                 "file name component length {} exceeds 255: {}",
@@ -194,7 +219,6 @@ pub fn path_problems(rel: &Path, target_root: &Path) -> Option<String> {
             ));
         }
     }
-    // 两轮检查都通过。
     None
 }
 

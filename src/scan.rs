@@ -5,9 +5,11 @@
 use std::fs;
 use std::io;
 // 路径相关的借用与拥有类型。
-use std::path::{Path, PathBuf};
+use std::path::Path;
 // 时间类型用于记录并复核修改时间。
 use std::time::{Duration, SystemTime};
+
+use oc_rsync_engine::walk::{WalkConfig, WalkdirWalker};
 
 // 复用 paths 模块的规则检查，避免同一套判断写两遍。
 use crate::paths::{looks_like_tmp, path_problems, windows_name_problems, RelPath};
@@ -39,10 +41,9 @@ pub struct Manifest {
     pub files: Vec<Entry>,
     // 文件大小之和，用于进度分母与剩余空间检查。
     pub total_bytes: u64,
-    // 被跳过的符号链接数：sy 会复制它们，但 rcca 无法校验。
+    // 被跳过的符号链接数：oc-rsync 会复制它们，但 rcca 无法校验。
     pub skipped_symlinks: usize,
-    // 特殊文件数（管道、套接字、设备节点）。sy 只认常规文件与符号链接，
-    // 这类条目交给它会阻塞或失败，因此 preflight 直接拒绝，这里只用于给出原因。
+    // 特殊文件数（管道、套接字、设备节点）：preflight 直接拒绝，这里只用于给出原因。
     pub skipped_special: usize,
     /// 第一个特殊文件的相对路径，供错误信息指路。
     pub first_special: Option<RelPath>,
@@ -89,15 +90,8 @@ pub fn scan(root: &Path, target_root: &Path) -> io::Result<Manifest> {
     scan_with_progress(root, target_root, &mut |_| {})
 }
 
-/// 与 `scan` 相同，但每扫描 256 个条目就回调一次已收集的文件数。
-///
-/// 第三个参数是 `&mut dyn FnMut(usize)`：`dyn Trait` 表示按 trait 对象做动态分发，
-/// `&mut` 允许回调内部维护状态（这里是计数器）。之所以用 trait 对象而不是泛型
-/// `F: FnMut(usize)`，是为了让 `scan` 与 `scan_with_progress` 共享同一份实现，
-/// 否则每次传入不同的闭包类型都会生成一份新的单态化代码。
-///
-/// 遍历方式是自己维护栈的深度优先搜索：`pending` 里放待展开的目录（相对路径），
-/// 循环弹出直到为空。相比递归，这在深目录树上不会消耗线程栈。
+/// 与 `scan` 相同，复用 `oc_rsync_engine::walk::WalkdirWalker`（不跟随符号链接）遍历，
+/// 每扫描 256 个条目回调一次已收集的文件数。
 pub fn scan_with_progress(
     // 源根目录，已规范化。
     root: &Path,
@@ -106,142 +100,81 @@ pub fn scan_with_progress(
     // 进度回调：参数是"目前已收集的文件数"。
     progress: &mut dyn FnMut(usize),
 ) -> io::Result<Manifest> {
-    // 空清单起点：`Default` 派生出来的构造函数。
     let mut manifest = Manifest::default();
-    // `seen` 统计遍历到的条目总数（含目录），用于控制回调频率。
     let mut seen = 0usize;
-    // 待展开目录栈；初始只有空路径，代表源根目录自身。
-    let mut pending: Vec<PathBuf> = vec![PathBuf::new()];
+    let walker = WalkdirWalker::new(root, WalkConfig::default().follow_symlinks(false));
 
-    // `while let` 在 `pop()` 返回 `Some` 时进入循环，栈空后自动结束。
-    while let Some(rel_dir) = pending.pop() {
-        // 空相对路径对应根目录本身，此时不能用 `join`（会产生多余的分隔符）。
-        let abs = if rel_dir.as_os_str().is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(&rel_dir)
-        };
-        // 读目录失败不直接返回错误，而是记录下来继续走：这样能一次报出全部问题。
-        // `match` 与 `?` 的区别就在这里，`?` 会在第一个错误处提前返回。
-        let read = match fs::read_dir(&abs) {
-            Ok(rd) => rd,
+    for item in walker {
+        let entry = match item {
+            Ok(e) => e,
             Err(err) => {
-                manifest
-                    .errors
-                    .push(format!("cannot read directory {}: {err}", abs.display()));
-                // `continue` 回到 `while` 顶部处理栈里的下一个目录。
+                manifest.errors.push(format!("{err}"));
                 continue;
             }
         };
 
-        // 先把这一层全部收下来，才能排序；`read_dir` 的顺序由文件系统决定，不可依赖。
-        let mut items = Vec::new();
-        // `read_dir` 返回的是"逐项产出 `Result` 的迭代器"：目录读到一半可能出错，
-        // 因此每项都要单独判断，不能直接 `collect` 成结果向量。
-        for item in read {
-            match item {
-                Ok(entry) => items.push(entry),
-                // 单个条目读失败不算致命，记进 errors 继续。
-                Err(err) => manifest.errors.push(format!(
-                    "cannot read directory entry {}: {err}",
-                    abs.display()
-                )),
-            }
-        }
-        // 按名字排序，让遍历顺序在多次运行之间保持一致（也便于测试断言）。
-        // `sort_by_key` 只计算一次键，这里键是文件名引用，开销很小。
-        items.sort_by_key(|e| e.file_name());
-
-        // 逐个条目判断类型、构造相对路径、做规则检查。
-        for item in items {
-            let name = item.file_name();
-            // `join` 拼出"相对源根目录"的路径，作为后续所有操作的唯一标识。
-            let child_rel = rel_dir.join(&name);
-            // 这里用 `symlink_metadata` 而不是 `metadata`：前者不跟随符号链接，
-            // 因此能看出某个条目本身是链接，而不是它指向的目标。
-            let meta = match fs::symlink_metadata(item.path()) {
-                Ok(m) => m,
-                // 元数据读不到就跳过这个条目，但记录下来。
-                Err(err) => {
-                    manifest.errors.push(format!(
-                        "cannot read metadata {}: {err}",
-                        item.path().display()
-                    ));
-                    continue;
-                }
-            };
-            // 由元数据判断类型，避免再发一次系统调用。
-            let file_type = meta.file_type();
-            // 符号链接会被 sy 复制，但 rcca 无法对它计算哈希，因此计入跳过而不是静默丢弃。
-            if file_type.is_symlink() {
-                manifest.skipped_symlinks += 1;
+        let child_rel = match entry.path().strip_prefix(root) {
+            Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
+            Ok(_) => continue,
+            Err(err) => {
+                manifest.errors.push(format!(
+                    "cannot compute relative path for {}: {err}",
+                    entry.path().display()
+                ));
                 continue;
             }
-            // 构造 `RelPath` 时会校验 `..`、绝对路径等情况；失败即视为路径规则冲突。
-            // 这里需要 `clone()`：`child_rel` 后面还要用来入栈或取大小。
-            let rel = match RelPath::new(child_rel.clone()) {
-                Ok(r) => r,
-                Err(err) => {
-                    // 错误类型是 `String`，正好可以直接塞进冲突列表。
-                    manifest.conflicts.push(err);
-                    continue;
-                }
-            };
-            // 平台相关的路径长度检查：目标根加相对路径是否超限。
-            if let Some(problem) = path_problems(rel.as_path(), target_root) {
-                manifest.conflicts.push(problem);
-            }
-            // Windows 保留名与非法字符检查；其他平台恒为 `None`。
-            if let Some(problem) = windows_name_problems(rel.as_path()) {
-                manifest.conflicts.push(problem);
-            }
-            // 源里出现形如 sy 临时文件的名字会造成混淆，提前报告。
-            if looks_like_tmp(&name) {
-                manifest.conflicts.push(format!(
-                    "source file name collides with the temp file rule ({}{}{}): {}",
-                    crate::paths::TMP_PREFIX,
-                    "xxxxxxxx",
-                    crate::paths::TMP_SUFFIX,
-                    rel.display()
-                ));
-            }
+        };
 
-            // 每个条目都计入 `seen`，用它控制回调频率。
-            seen += 1;
-            // 每 256 个条目上报一次，避免回调过于频繁。
-            // `is_multiple_of` 比 `% 256 == 0` 更直白，也不会有取模的语义歧义。
-            if seen.is_multiple_of(256) {
-                // 回调收到的是"已收集的文件数"，与 `seen` 不同：目录不计入文件数。
-                progress(manifest.files.len());
+        let meta = entry.metadata();
+        let file_type = entry.file_type();
+        // 符号链接会被 oc-rsync 复制，但 rcca 无法对它计算哈希，因此计入跳过而不是静默丢弃。
+        if file_type.is_symlink() {
+            manifest.skipped_symlinks += 1;
+            continue;
+        }
+        let rel = match RelPath::new(child_rel) {
+            Ok(r) => r,
+            Err(err) => {
+                manifest.conflicts.push(err);
+                continue;
             }
-            if file_type.is_dir() {
-                // 目录入栈，稍后展开；此时还不知道其内容大小。
-                pending.push(child_rel);
-            } else if file_type.is_file() {
-                // 普通文件：累加总字节数并记录条目。
-                manifest.total_bytes += meta.len();
-                manifest.files.push(Entry {
-                    rel,
-                    // `meta.modified()` 返回 `Result`，取不到修改时间时用 `.ok()` 变成 `None`。
-                    size: meta.len(),
-                    mtime: meta.modified().ok(),
-                });
-            } else {
-                // 剩下的都是特殊文件：管道、套接字、设备节点等。sy 会把它们当作常规文件
-                // 去读（管道会永久阻塞、设备可能读不完），因此记下第一个路径供 preflight 报错。
-                manifest.skipped_special += 1;
-                if manifest.first_special.is_none() {
-                    manifest.first_special = Some(rel);
-                }
+        };
+        if let Some(problem) = path_problems(rel.as_path(), target_root) {
+            manifest.conflicts.push(problem);
+        }
+        if let Some(problem) = windows_name_problems(rel.as_path()) {
+            manifest.conflicts.push(problem);
+        }
+        if looks_like_tmp(rel.file_name()) {
+            manifest.conflicts.push(format!(
+                "source file name collides with the reserved temp file pattern: {}",
+                rel.display()
+            ));
+        }
+
+        seen += 1;
+        if seen.is_multiple_of(256) {
+            progress(manifest.files.len());
+        }
+        if file_type.is_dir() {
+            continue;
+        } else if file_type.is_file() {
+            manifest.total_bytes += meta.len();
+            manifest.files.push(Entry {
+                rel,
+                size: meta.len(),
+                mtime: meta.modified().ok(),
+            });
+        } else {
+            manifest.skipped_special += 1;
+            if manifest.first_special.is_none() {
+                manifest.first_special = Some(rel);
             }
         }
     }
 
-    // `sort_by` 配合 `RelPath` 派生的 `Ord`，得到稳定的清单顺序。
     manifest.files.sort_by(|a, b| a.rel.cmp(&b.rel));
-    // 最后一次上报，确保进度行显示的是最终数量。
     progress(manifest.files.len());
-    // `Ok(...)` 包装成功结果；函数返回 `io::Result<Manifest>`。
     Ok(manifest)
 }
 
