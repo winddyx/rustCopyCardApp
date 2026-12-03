@@ -68,19 +68,32 @@ pub fn find_engine() -> Result<Engine> {
 }
 
 /// 在显式给出的目录与 `PATH` 中定位引擎，便于测试。
+///
+/// 同目录的候选按文件名前缀 `oc-rsync` 匹配，因此 `oc-rsync`、
+/// `oc-rsync-macos-arm64`、`oc-rsync-windows-x64.exe` 都算；架构后缀不参与解析。
+/// 多个候选时用 `--version` 试跑，跳过不能在本机执行的其它架构。
 fn locate(directory: &Path, path: Option<&OsStr>) -> Result<Engine> {
-    let local = directory.join(Kind::OcRsync.program_name());
-    if is_executable(&local) {
-        return Ok(Engine {
-            program: local,
-            kind: Kind::OcRsync,
-        });
+    let (candidates, unusable) = local_candidates(directory)?;
+    let mut failures = Vec::new();
+    for candidate in candidates {
+        if spawns(&candidate) {
+            return Ok(Engine {
+                program: candidate,
+                kind: Kind::OcRsync,
+            });
+        }
+        failures.push(candidate.display().to_string());
     }
-    // 同目录存在但不可执行：不要悄悄改用系统 rsync，否则用户会以为用的是自己放下的版本。
-    if fs::symlink_metadata(&local).is_ok() {
+    if !failures.is_empty() {
+        return Err(Error::copy(format!(
+            "no oc-rsync next to rcca can run on this host: {}",
+            failures.join(", ")
+        )));
+    }
+    if !unusable.is_empty() {
         return Err(Error::copy(format!(
             "found {} next to rcca but it is not an executable file",
-            local.display()
+            unusable[0].display()
         )));
     }
 
@@ -102,6 +115,63 @@ fn locate(directory: &Path, path: Option<&OsStr>) -> Result<Engine> {
     Err(Error::copy(
         "no copy engine found: put oc-rsync next to rcca or install rsync in PATH",
     ))
+}
+
+/// 列出同目录里名字以 `oc-rsync` 开头的文件。
+///
+/// 返回 (可执行候选, 存在但不可执行的候选)。候选按“精确 `oc-rsync` 优先，
+/// 其余按名字排序”排列，保证同一目录下结果稳定。
+fn local_candidates(directory: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return Err(Error::copy(format!(
+                "cannot list {} to find oc-rsync: {err}",
+                directory.display()
+            )));
+        }
+    };
+    let exact = Kind::OcRsync.program_name();
+    let mut candidates = Vec::new();
+    let mut unusable = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_text) = name.to_str() else {
+            continue;
+        };
+        if !name_text.starts_with("oc-rsync") {
+            continue;
+        }
+        let path = entry.path();
+        if is_executable(&path) {
+            candidates.push(path);
+        } else {
+            unusable.push(path);
+        }
+    }
+    candidates.sort_by(|left, right| {
+        let left_exact = left.file_name() == Some(OsStr::new(exact));
+        let right_exact = right.file_name() == Some(OsStr::new(exact));
+        // `true` 排在前面：相等时比较名字，保证顺序确定。
+        right_exact.cmp(&left_exact).then_with(|| left.cmp(right))
+    });
+    unusable.sort();
+    Ok((candidates, unusable))
+}
+
+/// 试跑候选的 `--version`，确认它能在本机执行。
+///
+/// 直接执行实际复制参数也能发现架构不符，但那时可能已经动过目标目录；
+/// 版本探测只读，且 oc-rsync 与 rsync 都支持这个参数。
+fn spawns(program: &Path) -> bool {
+    Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 /// 是否是当前用户可执行的常规文件。
@@ -333,6 +403,38 @@ mod tests {
         let engine = locate(dir.path(), Some(path_dir.path().as_os_str())).unwrap();
         assert_eq!(engine.kind, Kind::OcRsync);
         assert_eq!(engine.program, local);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matches_the_oc_rsync_prefix_and_ignores_the_arch_suffix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("oc-rsync-macos-arm64");
+        fs::write(&local, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine = locate(dir.path(), None).unwrap();
+        assert_eq!(engine.kind, Kind::OcRsync);
+        assert_eq!(engine.program, local);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_a_prefixed_binary_that_cannot_run_here() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = dir.path().join("oc-rsync-linux-armv7");
+        fs::write(&foreign, b"not a native executable").unwrap();
+        fs::set_permissions(&foreign, fs::Permissions::from_mode(0o755)).unwrap();
+        let native = dir.path().join("oc-rsync-macos-arm64");
+        fs::write(&native, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&native, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine = locate(dir.path(), None).unwrap();
+        assert_eq!(engine.program, native);
     }
 
     #[cfg(unix)]

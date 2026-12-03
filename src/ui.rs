@@ -1,4 +1,4 @@
-//! 运行期间绘制的那一行进度：阶段、整体百分比、已完成/总量字节和当前文件。
+//! 运行期间绘制的那一行进度：阶段、整体百分比、已完成/总量字节和文件计数。
 //!
 //! 没有进度条、没有速度、没有剩余时间估计。这一行在 stderr 上原地重绘。
 //! 当 stderr 不是终端或指定了 `--quiet` 时完全不绘制，此时 stdout 只有结果汇总。
@@ -76,8 +76,6 @@ const LABEL_W: usize = 6;
 const PCT_W: usize = 4;
 /// 固定列之间的空隙。
 const GAP: usize = 2;
-/// 留给文件名的最小宽度；比这更窄时干脆不显示文件名。
-const MIN_FILE: usize = 8;
 
 /// 这一行的绘制方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +104,8 @@ pub struct LiveHandle {
     total: Arc<AtomicU64>,
     // 扫描阶段已发现的文件数。
     scanned: Arc<AtomicUsize>,
+    // 清单里的常规文件总数，扫描结束后写入一次。
+    files: Arc<AtomicUsize>,
 }
 
 // 业务线程通过这三个 setter 更新状态，全部是 `Relaxed`：
@@ -122,7 +122,12 @@ impl LiveHandle {
         self.total.store(bytes, Ordering::Relaxed);
     }
 
-    /// 切换阶段。当前文件名来自 `Stats`，所以不用在这里重复设置。
+    /// 清单里的常规文件总数，扫描结束后调用一次。
+    pub fn set_files(&self, files: usize) {
+        self.files.store(files, Ordering::Relaxed);
+    }
+
+    /// 切换阶段。文件进度来自 `Stats`，所以不用在这里重复设置。
     pub fn set_phase(&self, phase: Phase) {
         // 先转成 `u8` 编码再存入原子变量。
         self.phase.store(phase.code(), Ordering::Relaxed);
@@ -151,6 +156,7 @@ impl Live {
             phase: Arc::new(AtomicU8::new(Phase::Scan.code())),
             total: Arc::new(AtomicU64::new(0)),
             scanned: Arc::new(AtomicUsize::new(0)),
+            files: Arc::new(AtomicUsize::new(0)),
         };
         // 停止标志先建成 `Arc`，稍后克隆一份给线程。
         let stop = Arc::new(AtomicBool::new(false));
@@ -289,19 +295,25 @@ fn render(state: &LiveHandle, stats: &Stats, width: usize, style: Style) -> Stri
     // 字节列只显示当前阶段自己的工作量，分母是源总字节数本身：显示两倍的合计
     // 会让人以为要处理的数据量比实际大一倍。分子同样夹到总量，避免越界。
     let bytes = bytes_columns(phase_bytes(phase, stats).min(total), total);
-    // 当前文件名从 `Stats` 读取（那里是跨线程共享的）。
-    let current = stats.current();
+    // 文件列显示“已完成/总数”：复制阶段只算真正搬运的常规文件，
+    // 校验阶段按处理完的文件计数（通过、失败与缺失都算处理过）。
+    let total_files = state.files.load(Ordering::Relaxed);
+    let done_files = match phase {
+        Phase::Copy => stats.copied_files.load(Ordering::Relaxed),
+        Phase::Verify => stats.verified_files.load(Ordering::Relaxed),
+        Phase::Scan => 0,
+    }
+    .min(total_files);
+    let files = format!("{done_files}/{total_files}");
 
-    // 依次尝试四种布局：完整、省略文件名、只留百分比、极端情况下截断。
-    // `fixed` 是除文件名之外所有列的宽度之和。
+    // 依次尝试三种布局：完整、省略文件计数、只留百分比。
+    // `fixed` 是除文件计数之外所有列的宽度之和。
     let fixed = LABEL_W + 1 + PCT_W + GAP + bytes.width() + GAP;
-    if width >= fixed + MIN_FILE {
-        // 空间够放文件名：超出部分从开头截断，保留扩展名。
-        // `" ".repeat(GAP)` 生成 GAP 个空格，作为固定间隔。
-        let shown = truncate_start(&current, width - fixed);
-        format!("{label} {pct}{}{bytes}  {shown}", " ".repeat(GAP))
+    if width >= fixed + files.width() {
+        // 空间够放文件计数：超过部分不再显示其他内容。
+        format!("{label} {pct}{}{bytes}  {files}", " ".repeat(GAP))
     } else if width >= fixed {
-        // 放不下文件名时去掉它，并去掉行尾多余的空格。
+        // 放不下文件计数时去掉它，并去掉行尾多余的空格。
         format!("{label} {pct}{}{bytes}", " ".repeat(GAP))
             .trim_end()
             .to_string()
@@ -376,40 +388,6 @@ fn paint(text: &str, code: &str, style: Style) -> String {
     format!("\x1b[{code}m{trimmed}\x1b[0m{padding}")
 }
 
-/// 从开头截断，保留尾部。
-///
-/// 文件名被截断时保留尾部，是为了让扩展名（.MOV、.MP4）仍然可见。
-/// 这里按 `char` 逐个处理而不是按字节切片，否则中文等多字节字符会被切开。
-fn truncate_start(s: &str, max_width: usize) -> String {
-    // 放得下就原样返回，`width()` 是显示宽度而不是字符数。
-    if s.width() <= max_width {
-        return s.to_string();
-    }
-    if max_width <= 1 {
-        // 连省略号都放不下，返回空串。
-        return String::new();
-    }
-    // 留一列给省略号。
-    let target = max_width - 1;
-    let mut tail: Vec<char> = Vec::new();
-    let mut used = 0;
-    // 从后往前收集字符，此时顺序是反的，最后需要 `reverse`。
-    for ch in s.chars().rev() {
-        // `UnicodeWidthChar::width` 直接取单个字符的显示宽度，全角字符算两列。
-        // 取不到宽度的字符（控制字符）按 0 处理，与整串 `width()` 的口径一致。
-        let w = ch.width().unwrap_or(0);
-        if used + w > target {
-            break;
-        }
-        used += w;
-        tail.push(ch);
-    }
-    // 收集时是反向的，先翻回来才符合阅读顺序。
-    tail.reverse();
-    // `collect::<String>()` 把字符向量拼成字符串，turbofish 语法指定目标类型。
-    format!("…{}", tail.into_iter().collect::<String>())
-}
-
 /// 从尾部截断，保留开头。
 fn truncate_end(s: &str, max_width: usize) -> String {
     if s.width() <= max_width {
@@ -423,7 +401,7 @@ fn truncate_end(s: &str, max_width: usize) -> String {
     let mut used = 0;
     // 正向收集，直到再加一个字符就会超出 `max_width - 1`（留位给省略号）。
     for ch in s.chars() {
-        // 与 `truncate_start` 相同：单字符宽度按 `UnicodeWidthChar` 取，不分配临时字符串。
+        // 单字符宽度按 `UnicodeWidthChar` 取，不分配临时字符串。
         let w = ch.width().unwrap_or(0);
         if used + w > max_width - 1 {
             break;
@@ -490,6 +468,7 @@ mod tests {
             phase: Arc::new(AtomicU8::new(phase.code())),
             total: Arc::new(AtomicU64::new(total)),
             scanned: Arc::new(AtomicUsize::new(0)),
+            files: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -504,13 +483,14 @@ mod tests {
     }
 
     #[test]
-    fn line_shows_percent_bytes_and_file() {
+    fn line_shows_percent_bytes_and_file_count() {
         let stats = Stats::new();
         // 直接写原子计数，模拟"复制阶段已经处理完全部源字节"；3 GiB 正好显示成 3.0。
         let three_gib = 3 * 1024 * 1024 * 1024;
         stats.copied_bytes.store(three_gib, Ordering::Relaxed);
-        stats.set_current("A001_06141325_C026.mov");
+        stats.copied_files.store(12, Ordering::Relaxed);
         let handle = view(Phase::Copy, three_gib);
+        handle.set_files(1900);
         let line = render(&handle, &stats, 100, Style::PLAIN);
         assert!(line.starts_with("COPY  "), "{line}");
         // 复制完成等于整体进度的一半。
@@ -518,28 +498,35 @@ mod tests {
         // 字节列的分母是源总字节数本身，不是百分比用的两倍。
         assert!(line.contains("3.0/3.0 GiB"), "{line}");
         assert!(!line.contains("6.0"), "no doubled byte column: {line}");
-        assert!(line.ends_with("A001_06141325_C026.mov"), "{line}");
+        // 文件列是“已完成/总数”，不再显示文件名。
+        assert!(line.ends_with("12/1900"), "{line}");
+        assert!(!line.contains("MOV"), "no file name: {line}");
         // 任何情况下都不能超出终端宽度。
         assert!(line.width() <= 100, "{line}");
     }
 
     #[test]
-    fn verify_restarts_the_byte_column_at_zero() {
+    fn verify_restarts_the_byte_column_and_counts_checked_files() {
         let stats = Stats::new();
         // 复制已完成，校验刚刚开始：百分比已在一半，字节列重新从 0 起算。
         let three_gib = 3 * 1024 * 1024 * 1024;
         stats.copied_bytes.store(three_gib, Ordering::Relaxed);
+        stats.copied_files.store(1900, Ordering::Relaxed);
         let handle = view(Phase::Verify, three_gib);
+        handle.set_files(1900);
         let line = render(&handle, &stats, 100, Style::PLAIN);
         assert!(line.starts_with("VERIFY"), "{line}");
         assert!(line.contains("50%"), "{line}");
         assert!(line.contains("0.0/3.0 GiB"), "{line}");
-        // 校验覆盖了 1 GiB 后，字节列跟着增长，分母始终是源总字节数。
+        assert!(line.ends_with("0/1900"), "{line}");
+        // 校验覆盖了 1 GiB 后，字节列跟着增长，文件计数也增长。
         stats
             .hashed_bytes
             .store(2 * 1024 * 1024 * 1024, Ordering::Relaxed);
+        stats.verified_files.store(777, Ordering::Relaxed);
         let line = render(&handle, &stats, 100, Style::PLAIN);
         assert!(line.contains("1.0/3.0 GiB"), "{line}");
+        assert!(line.ends_with("777/1900"), "{line}");
     }
 
     #[test]
@@ -571,11 +558,14 @@ mod tests {
         // 复制 5 KiB，校验两侧合计 10 KiB，恰好等于分母的两倍。
         stats.copied_bytes.store(5 * 1024, Ordering::Relaxed);
         stats.hashed_bytes.store(10 * 1024, Ordering::Relaxed);
+        stats.verified_files.store(3, Ordering::Relaxed);
         let handle = view(Phase::Verify, 5 * 1024);
+        handle.set_files(3);
         let line = render(&handle, &stats, 80, Style::PLAIN);
         assert!(line.contains("100%"), "{line}");
         // 校验阶段两侧各读 5 KiB，字节列按一侧计算正好是源总字节数。
         assert!(line.contains("5.0/5.0 KiB"), "{line}");
+        assert!(line.ends_with("3/3"), "{line}");
     }
 
     #[test]
@@ -585,75 +575,78 @@ mod tests {
         stats.copied_bytes.store(9_999, Ordering::Relaxed);
         stats.hashed_bytes.store(99_999, Ordering::Relaxed);
         let handle = view(Phase::Verify, 5 * 1024);
+        handle.set_files(4);
+        stats.verified_files.store(99, Ordering::Relaxed);
         let line = render(&handle, &stats, 80, Style::PLAIN);
         assert!(line.contains("100%"), "{line}");
-        // 计数虚高时字节列的分子也只到源总字节数为止。
+        // 计数虚高时字节列的分子也只到源总字节数为止，文件计数也不会超过总数。
         assert!(line.contains("5.0/5.0 KiB"), "{line}");
+        assert!(line.ends_with("4/4"), "{line}");
     }
 
     #[test]
     fn a_zero_byte_total_shows_no_percentage() {
         // 源里全是 0 字节文件时分母为 0：百分比没有定义，不能报 100%。
         let stats = Stats::new();
-        stats.set_current("empty.bin");
-        let line = render(&view(Phase::Copy, 0), &stats, 80, Style::PLAIN);
+        let handle = view(Phase::Copy, 0);
+        handle.set_files(1);
+        let line = render(&handle, &stats, 80, Style::PLAIN);
         assert!(!line.contains('%'), "no percentage without bytes: {line}");
         // 短横线占的宽度与 `100%` 相同（4 列），固定列因此不会挪位。
-        assert_eq!(line, "COPY      -  0/0 B  empty.bin");
+        assert_eq!(line, "COPY      -  0/0 B  0/1");
     }
 
     #[test]
-    fn both_phases_align_the_file_name() {
+    fn both_phases_align_the_file_count() {
         let stats = Stats::new();
-        stats.set_current("x.mov");
-        // 同一份数据在 COPY 与 VERIFY 两个阶段各渲染一次。
-        let copy = render(&view(Phase::Copy, 0), &stats, 80, Style::PLAIN);
-        let verify = render(&view(Phase::Verify, 0), &stats, 80, Style::PLAIN);
-        // 计算文件名所在列：截取到 `x` 之前的部分，再取显示宽度。
-        // 闭包在测试里复用两次，省得写两遍表达式。
-        let column = |line: &str| line[..line.find('x').unwrap()].width();
+        stats.copied_files.store(12, Ordering::Relaxed);
+        stats.verified_files.store(12, Ordering::Relaxed);
+        let handle = view(Phase::Copy, 0);
+        handle.set_files(1900);
+        // 同一份计数在 COPY 与 VERIFY 两个阶段各渲染一次。
+        let copy = render(&handle, &stats, 80, Style::PLAIN);
+        let verify_handle = view(Phase::Verify, 0);
+        verify_handle.set_files(1900);
+        let verify = render(&verify_handle, &stats, 80, Style::PLAIN);
+        assert!(copy.ends_with("12/1900"), "{copy}");
+        assert!(verify.ends_with("12/1900"), "{verify}");
+        // 文件列起点对齐：取计数之前的显示宽度。
+        let column = |line: &str| line[..line.find("12/1900").unwrap()].width();
         assert_eq!(column(&copy), column(&verify), "the file column must align");
-        assert!(verify.starts_with("VERIFY"), "{verify}");
-    }
-
-    #[test]
-    fn long_names_keep_their_tail() {
-        let stats = Stats::new();
-        stats.set_current("session_01_cameraA_0001.MOV");
-        // 52 列宽足以放下固定列，但放不下完整文件名，触发截断。
-        let line = render(&view(Phase::Verify, 1_000_000), &stats, 52, Style::PLAIN);
-        assert!(line.width() <= 52, "{line}");
-        // 截断保留尾部，扩展名因此还在。
-        assert!(line.ends_with("_0001.MOV"), "keep the extension: {line}");
     }
 
     #[test]
     fn narrow_terminals_drop_fields_in_order() {
         let stats = Stats::new();
-        stats.set_current("A001_06141325_C026.mov");
+        stats.copied_files.store(12, Ordering::Relaxed);
         let handle = view(Phase::Copy, 1_000_000);
+        handle.set_files(1900);
         // 扫一遍不同宽度，任何宽度下渲染结果都不能超宽。
-        // 数组里的 `10usize` 给出元素类型，后面的数字沿用 `usize`。
         for width in [10usize, 12, 16, 20, 24, 30, 40, 60, 120] {
             let line = render(&handle, &stats, width, Style::PLAIN);
             assert!(line.width() <= width, "too wide at {width}: {line}");
         }
+        // 宽度刚好放不下文件计数时，先丢掉计数，标签和字节列保留。
+        let line = render(&handle, &stats, 31, Style::PLAIN);
+        assert!(!line.contains("12/1900"), "drop the count first: {line}");
+        assert!(line.starts_with("COPY"), "{line}");
     }
 
     #[test]
     fn color_style_only_paints_the_label() {
         let stats = Stats::new();
-        stats.set_current("x.mov");
+        stats.copied_files.store(12, Ordering::Relaxed);
         let handle = view(Phase::Copy, 1_000);
+        handle.set_files(1900);
         let plain = render(&handle, &stats, 80, Style::PLAIN);
         // `\x1b` 是转义符：纯文本输出里不应出现任何 SGR 序列。
         assert!(!plain.contains('\x1b'), "plain text must not carry SGR");
 
         // 结构体字面量只覆盖一个字段，`Style` 只有这一个字段，所以不必写 `..`。
         let colored = render(&handle, &stats, 80, Style { color: true });
-        // 只有标签被着色，文件名的部分保持原样。
+        // 只有标签被着色，文件计数保持原样。
         assert!(colored.starts_with("\x1b[2mCOPY\x1b[0m"), "{colored}");
-        assert!(colored.ends_with("x.mov"), "{colored}");
+        assert!(colored.ends_with("12/1900"), "{colored}");
     }
 
     #[test]

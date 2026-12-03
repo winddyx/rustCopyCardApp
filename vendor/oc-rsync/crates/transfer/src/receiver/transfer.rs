@@ -1,0 +1,921 @@
+//! Transfer orchestration for the receiver role.
+//!
+//! Provides the `run`, `run_sync`, `run_pipelined`, and `run_pipelined_incremental`
+//! entry points plus the common `setup_transfer` initialization. The driving
+//! loops live in their own submodules:
+//!
+//! - `sync` - sequential per-file transfer used by `run_sync`.
+//! - `pipelined` - decoupled two-phase pipeline used by `run_pipelined`.
+//! - `pipelined_incremental` - same as `pipelined` plus incremental directory
+//!   creation and failed-dir tracking.
+//! - `setup` - common multiplex/filter/file-list setup.
+//! - `phases` - protocol phase exchange and goodbye handshake.
+//! - `candidates` - candidate-file selection for the pipelined paths.
+//! - `pipeline` - the inner `run_pipeline_loop_decoupled` plus dry-run loop.
+
+mod candidates;
+mod phases;
+mod pipeline;
+mod pipelined;
+mod pipelined_incremental;
+mod setup;
+mod sync;
+
+pub(in crate::receiver) use setup::parse_wire_filters_for_receiver;
+
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use logging::{debug_log, info_log};
+
+use crate::receiver::ReceiverContext;
+use crate::receiver::stats::TransferStats;
+
+impl ReceiverContext {
+    /// Runs the receiver role to completion.
+    ///
+    /// Orchestrates the full receive operation: file list reception, signature
+    /// generation, delta application, and metadata finalization. Delegates to
+    /// `run_pipelined_incremental` (with `incremental-flist`) or `run_pipelined`.
+    ///
+    /// # Upstream Reference
+    ///
+    /// - `receiver.c:720` - `recv_files()` main reception loop
+    /// - `main.c:1160-1200` - `do_recv()` orchestration
+    pub fn run<R: Read, W: Write + crate::writer::MsgInfoSender + ?Sized>(
+        &mut self,
+        reader: crate::reader::ServerReader<R>,
+        writer: &mut W,
+        progress: Option<&mut dyn crate::TransferProgressCallback>,
+    ) -> io::Result<TransferStats> {
+        #[cfg(feature = "incremental-flist")]
+        {
+            self.run_pipelined_incremental(
+                reader,
+                writer,
+                crate::pipeline::PipelineConfig::default(),
+                progress,
+            )
+        }
+        #[cfg(not(feature = "incremental-flist"))]
+        {
+            let _ = progress;
+            self.run_pipelined(reader, writer, crate::pipeline::PipelineConfig::default())
+        }
+    }
+
+    /// Finalizes a completed transfer's delayed updates and hardlink followers,
+    /// in the order upstream mandates.
+    ///
+    /// `handle_delayed_updates` runs first, renaming every `--delay-updates`
+    /// leader out of the `.~tmp~` partial-dir to its final path; only then does
+    /// `create_hardlinks` link followers to those leaders. Running the hardlink
+    /// pass first would target a leader still staged under `.~tmp~` - `ENOENT`
+    /// (a fatal transfer error) or a stale pre-existing inode with the wrong
+    /// content.
+    ///
+    /// This is the single ordering site shared by both pipelined drivers
+    /// (`run_pipelined` and `run_pipelined_incremental`) so they cannot drift
+    /// apart.
+    ///
+    /// # Upstream Reference
+    ///
+    /// - `receiver.c:694-695` - `handle_delayed_updates()` at `phase == 2`.
+    /// - `receiver.c:551-552` - only after the delayed rename does
+    ///   `send_msg_success()` drive `finish_hard_link()` (`hlink.c:475`,
+    ///   `generator.c:2169`) to link the leader's followers.
+    pub(in crate::receiver) fn finalize_delayed_updates_and_hardlinks<W>(
+        &mut self,
+        dest_dir: &Path,
+        #[cfg(unix)] sandbox: Option<&fast_io::DirSandbox>,
+        all_delayed_updates: &[(PathBuf, PathBuf)],
+        writer: &mut W,
+    ) -> io::Result<()>
+    where
+        W: Write + crate::writer::MsgInfoSender + ?Sized,
+    {
+        if !all_delayed_updates.is_empty() {
+            let backup_cfg = if self.config.flags.backup {
+                Some(crate::disk_commit::BackupConfig {
+                    dest_dir: dest_dir.to_path_buf(),
+                    backup_dir: self.config.backup_dir.as_ref().map(PathBuf::from),
+                    suffix: self.config.effective_backup_suffix().into(),
+                })
+            } else {
+                None
+            };
+            // A delayed rename that fails (e.g. EACCES under a Landlock
+            // sandbox without ACCESS_FS_REFER on kernels 5.13-5.18) sets
+            // IOERR_GENERAL so the transfer exits 23 (RERR_PARTIAL) instead
+            // of reporting success while the file was never updated.
+            self.flist_io_error |= handle_delayed_updates(all_delayed_updates, backup_cfg);
+        }
+
+        #[cfg(unix)]
+        self.create_hardlinks(dest_dir, sandbox, writer)?;
+        #[cfg(not(unix))]
+        self.create_hardlinks(dest_dir, writer)?;
+
+        Ok(())
+    }
+
+    /// True when the delete pass has work to do at the EARLY site, before the
+    /// per-file transfer loop.
+    ///
+    /// Covers `--delete-before` and `--delete-during` (each an immediate sweep
+    /// here) and `--delete-delay` (which *decides* its victim set here, deferring
+    /// the unlink to the late site - upstream generator.c:2315-2327 calls
+    /// `delete_in_dir()` during the walk, and `delete_during == 2` records the
+    /// victim via `remember_delete()` rather than unlinking). `--delete-after`
+    /// alone does nothing early. The phase dispatch in
+    /// [`run_receiver_delete_pass`](Self::run_receiver_delete_pass) picks
+    /// immediate-vs-collect per mode.
+    ///
+    /// upstream: generator.c:2280-2281 (`delete_before` -> `do_delete_pass()` up
+    /// front), generator.c:2315-2327 (`delete_during` / `delete_during == 2`
+    /// decide as each directory is entered during the loop).
+    pub(in crate::receiver) fn delete_pass_is_early(&self) -> bool {
+        self.config.flags.delete && !self.config.deletion.delete_after
+    }
+
+    /// True when the delete pass has work to do at the LATE site, after the
+    /// per-file transfer loop.
+    ///
+    /// Covers `--delete-after` (an immediate sweep here, once every destination
+    /// `.rsync-filter` merge file has landed so its protect rules apply) AND
+    /// `--delete-delay` (which *executes* the victims it decided early). Both are
+    /// the upstream `late_delete` modes (`delete_during == 2 || delete_after`).
+    ///
+    /// `--delete-delay`'s split is load-bearing: upstream decides during the walk
+    /// (deferring only the unlink) so it DELETES a per-dir-merge-protected entry
+    /// exactly as `--delete-during` does (verified vs upstream 3.4.4 over SSH),
+    /// yet the unlink and `*deleting` output happen after the whole transfer -
+    /// so a mid-transfer abort leaves the stale file in place.
+    ///
+    /// upstream: generator.c:2425-2428 - `do_delayed_deletions()` (delay) and
+    /// `do_delete_pass()` (after) both run after `generate_files()` finishes.
+    pub(in crate::receiver) fn delete_pass_is_late(&self) -> bool {
+        self.config.flags.delete && self.config.deletion.late_delete
+    }
+
+    /// Runs the destination delete pass for `phase` and folds its results into
+    /// `stats`. Called once at the early site (before the per-file loop) and once
+    /// at the late site (after it, before finalize); the mode decides what each
+    /// phase actually does:
+    ///
+    /// | mode | early | late |
+    /// |------|-------|------|
+    /// | `--delete-before` / `--delete-during` | immediate sweep | - |
+    /// | `--delete-after` | - | immediate sweep |
+    /// | `--delete-delay` (parallel path) | collect victims | execute victims |
+    /// | `--delete-delay` (+`--max-delete`/`-x`) | immediate sweep | - |
+    ///
+    /// A `--delete-delay` run that would route through the serial, leaf-granular
+    /// executor (`--max-delete` cap or `--one-file-system` boundary) cannot defer
+    /// through the collect/execute split, so it stays on the immediate early pass,
+    /// mirroring the engine crate's `delay_decides_during` gate.
+    ///
+    /// # Upstream Reference
+    ///
+    /// - `generator.c:358` - `do_delete_pass()` tree sweep (before/after)
+    /// - `generator.c:279` - `delete_in_dir()` per-directory candidate check
+    /// - `generator.c:157` - `remember_delete()` records a delay victim
+    /// - `generator.c:2419` - `do_delayed_deletions()` unlinks delay victims
+    /// - `exclude.c:875` - `change_local_filter_dir()` reloads dest `.rsync-filter`
+    pub(in crate::receiver) fn run_receiver_delete_pass<W>(
+        &mut self,
+        phase: DeletePassPhase,
+        dest_dir: &Path,
+        #[cfg(unix)] sandbox: Option<&std::sync::Arc<fast_io::DirSandbox>>,
+        writer: &mut W,
+        stats: &mut TransferStats,
+    ) -> io::Result<()>
+    where
+        W: Write + crate::writer::MsgInfoSender + ?Sized,
+    {
+        // `--delete-delay` (`delete_during == 2`): late_delete without the
+        // `delete_after` decision-deferral. Deferrable only on the parallel path.
+        let delay = self.config.deletion.late_delete && !self.config.deletion.delete_after;
+        let deferrable_delay = delay && !self.delete_pass_uses_serial_executor();
+
+        match phase {
+            DeletePassPhase::Early => {
+                if deferrable_delay {
+                    // upstream: generator.c:345 remember_delete() records each
+                    // victim during the walk; the unlink is deferred.
+                    let (victims, io_bits) = self.collect_delayed_deletions(
+                        dest_dir,
+                        #[cfg(unix)]
+                        sandbox,
+                        writer,
+                    )?;
+                    stats.io_error |= io_bits;
+                    self.delayed_delete_victims = victims;
+                } else {
+                    self.run_immediate_delete_pass(
+                        dest_dir,
+                        #[cfg(unix)]
+                        sandbox,
+                        writer,
+                        stats,
+                    )?;
+                }
+            }
+            DeletePassPhase::Late => {
+                if self.config.deletion.delete_after {
+                    self.run_immediate_delete_pass(
+                        dest_dir,
+                        #[cfg(unix)]
+                        sandbox,
+                        writer,
+                        stats,
+                    )?;
+                } else if deferrable_delay {
+                    // upstream: generator.c:2419 do_delayed_deletions() unlinks the
+                    // remembered victims after the whole transfer has completed.
+                    let victims = std::mem::take(&mut self.delayed_delete_victims);
+                    let (delete_stats, io_bits) = self.execute_delayed_deletions(
+                        dest_dir,
+                        #[cfg(unix)]
+                        sandbox,
+                        &victims,
+                        writer,
+                    )?;
+                    stats.io_error |= io_bits;
+                    stats.delete_stats = delete_stats;
+                    // Carry the per-type counters into the receiver context so the
+                    // goodbye handshake can emit NDX_DEL_STATS to the peer sender.
+                    // upstream: generator.c:2437-2440 - late write_del_stats().
+                    self.pending_del_stats = delete_stats;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Immediate delete sweep: scan, unlink, emit, and fold the stats into
+    /// `stats`. Used by `--delete-before` / `--delete-during` / `--delete-after`
+    /// and a capped/`--one-file-system` `--delete-delay`.
+    fn run_immediate_delete_pass<W>(
+        &mut self,
+        dest_dir: &Path,
+        #[cfg(unix)] sandbox: Option<&std::sync::Arc<fast_io::DirSandbox>>,
+        writer: &mut W,
+        stats: &mut TransferStats,
+    ) -> io::Result<()>
+    where
+        W: Write + crate::writer::MsgInfoSender + ?Sized,
+    {
+        let (delete_stats, limit_exceeded, io_bits) = self.delete_extraneous_files(
+            dest_dir,
+            #[cfg(unix)]
+            sandbox,
+            writer,
+        )?;
+        stats.io_error |= io_bits;
+        stats.delete_stats = delete_stats;
+        stats.delete_limit_exceeded = limit_exceeded;
+        // Carry the per-type counters into the receiver context so the goodbye
+        // handshake can emit NDX_DEL_STATS to the peer sender.
+        // upstream: generator.c:2393-2398 - write_del_stats() emission.
+        self.pending_del_stats = delete_stats;
+        Ok(())
+    }
+}
+
+/// Which side of the per-file transfer loop a
+/// [`run_receiver_delete_pass`](ReceiverContext::run_receiver_delete_pass) call
+/// sits on. The mode decides what work each phase performs (see that method).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::receiver) enum DeletePassPhase {
+    /// Before the per-file transfer loop (upstream `do_delete_pass()` /
+    /// `delete_in_dir()` during the walk).
+    Early,
+    /// After the per-file transfer loop (upstream `do_delayed_deletions()` /
+    /// late `do_delete_pass()`).
+    Late,
+}
+
+/// Renames all delayed-update files from their `.~tmp~` staging paths to
+/// their final destinations, then removes the empty `.~tmp~` directories.
+///
+/// Mirrors upstream `receiver.c:422-450 handle_delayed_updates()` which
+/// iterates `delayed_bits`, renames each file from its `partial_dir_fname()`
+/// path to the final destination, and calls `handle_partial_dir(PDIR_DELETE)`.
+///
+/// When `backup_config` is `Some`, backs up the existing destination file
+/// before the rename (upstream: `receiver.c:431 make_backup(fname, False)`).
+///
+/// A failed rename (or backup) is logged and does not abort the sweep -
+/// remaining files are still renamed, matching upstream which calls
+/// `rsyserr(FERROR_XFER, ...)` and continues. The failure is NOT silently
+/// swallowed, though: this returns the accumulated `io_error` bitfield
+/// (`IOERR_GENERAL` when any rename/backup failed, else 0) so the caller can
+/// fold it into the transfer's `io_error` and surface exit code 23
+/// (`RERR_PARTIAL`). Upstream achieves the same via the
+/// `FERROR_XFER -> got_xfer_error -> RERR_PARTIAL` side channel
+/// (log.c:309-316, cleanup.c:210-218, main.c:1630-1631).
+///
+/// This matters on Linux kernels 5.13-5.18: those have Landlock but lack
+/// `LANDLOCK_ACCESS_FS_REFER` (added in 5.19), so the cross-directory rename
+/// out of the `.~tmp~` staging dir is denied with `EACCES` under a sandbox.
+/// Without the returned io_error bit the file would silently not be updated
+/// while the process still exited 0 - silent data loss.
+pub(in crate::receiver) fn handle_delayed_updates(
+    delayed: &[(PathBuf, PathBuf)],
+    backup_config: Option<crate::disk_commit::BackupConfig>,
+) -> i32 {
+    use std::collections::HashSet;
+    use std::fs;
+
+    use crate::generator::io_error_flags::IOERR_GENERAL;
+
+    let mut staging_dirs: HashSet<PathBuf> = HashSet::new();
+    // Mirrors upstream's got_xfer_error: any rename/backup failure here is a
+    // transfer error that must yield exit 23 (RERR_PARTIAL), not a silent 0.
+    let mut io_error = 0;
+
+    for (staging_path, final_path) in delayed {
+        // upstream: receiver.c:431-432 - make_backup(fname, False)
+        if let Some(ref bc) = backup_config {
+            if final_path.exists() {
+                let backup_path = engine::compute_backup_path(
+                    &bc.dest_dir,
+                    final_path,
+                    None,
+                    bc.backup_dir.as_deref(),
+                    &bc.suffix,
+                );
+                if let Some(parent) = backup_path.parent() {
+                    if !parent.exists() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                match fs::rename(final_path, &backup_path) {
+                    Ok(()) => {
+                        // upstream: backup.c:216-217 - DEBUG_GTE(BACKUP, 1)
+                        // RENAME success notice. The delayed-updates sweep is
+                        // the third backup site (alongside disk-commit and
+                        // local-copy); upstream emits this from
+                        // backup.c:make_backup() regardless of caller.
+                        engine::trace_make_backup_rename(&final_path.display().to_string());
+                        // upstream: backup.c:352-353 - INFO_GTE(BACKUP, 1)
+                        // rprintf(FINFO, "backed up %s to %s\n", fname, buf)
+                        // fires on success label of make_backup() after the
+                        // rename completes. Paths are displayed relative to
+                        // the destination root to match the upstream test
+                        // assertions (testsuite/backup.test:29,43,56).
+                        let final_rel = final_path.strip_prefix(&bc.dest_dir).unwrap_or(final_path);
+                        let backup_rel = backup_path
+                            .strip_prefix(&bc.dest_dir)
+                            .unwrap_or(&backup_path);
+                        info_log!(
+                            Backup,
+                            1,
+                            "backed up {} to {}",
+                            final_rel.display(),
+                            backup_rel.display()
+                        );
+                    }
+                    Err(e) => {
+                        // upstream: make_backup() -> rsyserr(FERROR_XFER, ...)
+                        // sets got_xfer_error -> RERR_PARTIAL.
+                        eprintln!("rsync: backup failed for {}: {e}", final_path.display());
+                        io_error |= IOERR_GENERAL;
+                    }
+                }
+            }
+        }
+
+        // upstream: receiver.c:433-435 - DEBUG_GTE(RECV, 1) rename notice
+        debug_log!(
+            Recv,
+            1,
+            "renaming {} to {}",
+            staging_path.display(),
+            final_path.display()
+        );
+
+        // upstream: receiver.c:439 - do_rename(partialptr, fname)
+        if let Err(e) = fs::rename(staging_path, final_path) {
+            // upstream: rsyserr(FERROR_XFER, ...) sets got_xfer_error ->
+            // RERR_PARTIAL (exit 23). On kernels 5.13-5.18 the Landlock
+            // sandbox lacks ACCESS_FS_REFER, so this cross-dir rename is
+            // denied with EACCES; flag it so the file's absence is visible
+            // via a non-zero exit rather than silently skipped.
+            eprintln!(
+                "rsync: rename failed for {} (from {}): {e}",
+                final_path.display(),
+                staging_path.display()
+            );
+            io_error |= IOERR_GENERAL;
+            continue;
+        }
+
+        // Track parent staging directories for cleanup.
+        if let Some(parent) = staging_path.parent() {
+            staging_dirs.insert(parent.to_path_buf());
+        }
+    }
+
+    // upstream: receiver.c:446 - handle_partial_dir(partialptr, PDIR_DELETE)
+    // Remove empty .~tmp~ staging directories.
+    for dir in &staging_dirs {
+        let _ = fs::remove_dir(dir);
+    }
+
+    io_error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// Verifies the delayed rename sweep moves files from staging paths to
+    /// final destinations, matching upstream `receiver.c:422-450`.
+    #[test]
+    fn handle_delayed_updates_renames_staged_files() {
+        let dir = test_support::create_tempdir();
+        let staging_dir = dir.path().join(".~tmp~");
+        fs::create_dir(&staging_dir).unwrap();
+
+        // Create two staged files.
+        let staged_a = staging_dir.join("a.txt");
+        let staged_b = staging_dir.join("b.txt");
+        fs::write(&staged_a, b"content-a").unwrap();
+        fs::write(&staged_b, b"content-b").unwrap();
+
+        let final_a = dir.path().join("a.txt");
+        let final_b = dir.path().join("b.txt");
+
+        let delayed = vec![
+            (staged_a.clone(), final_a.clone()),
+            (staged_b.clone(), final_b.clone()),
+        ];
+
+        handle_delayed_updates(&delayed, None);
+
+        // Files should be at final paths.
+        assert_eq!(fs::read_to_string(&final_a).unwrap(), "content-a");
+        assert_eq!(fs::read_to_string(&final_b).unwrap(), "content-b");
+
+        // Staging paths should no longer exist.
+        assert!(!staged_a.exists());
+        assert!(!staged_b.exists());
+
+        // The empty .~tmp~ directory should have been cleaned up.
+        assert!(
+            !staging_dir.exists(),
+            "empty .~tmp~ dir should be removed after sweep"
+        );
+    }
+
+    /// Verifies that the sweep cleans up the `.~tmp~` directory even when
+    /// it contained multiple files across different parent directories.
+    #[test]
+    fn handle_delayed_updates_cleans_multiple_staging_dirs() {
+        let dir = test_support::create_tempdir();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+
+        let tmp1 = dir.path().join(".~tmp~");
+        let tmp2 = sub.join(".~tmp~");
+        fs::create_dir(&tmp1).unwrap();
+        fs::create_dir(&tmp2).unwrap();
+
+        let staged1 = tmp1.join("f1.txt");
+        let staged2 = tmp2.join("f2.txt");
+        fs::write(&staged1, b"one").unwrap();
+        fs::write(&staged2, b"two").unwrap();
+
+        let final1 = dir.path().join("f1.txt");
+        let final2 = sub.join("f2.txt");
+
+        let delayed = vec![
+            (staged1.clone(), final1.clone()),
+            (staged2.clone(), final2.clone()),
+        ];
+
+        handle_delayed_updates(&delayed, None);
+
+        assert_eq!(fs::read_to_string(&final1).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&final2).unwrap(), "two");
+        assert!(!tmp1.exists());
+        assert!(!tmp2.exists());
+    }
+
+    /// Verifies the sweep continues past a rename failure (matching upstream
+    /// which logs the error but does not abort) AND flags the failure so the
+    /// transfer exits 23 rather than silently reporting success.
+    ///
+    /// WHY: on kernels 5.13-5.18 the Landlock sandbox lacks
+    /// `ACCESS_FS_REFER`, so the cross-directory rename out of `.~tmp~` is
+    /// denied with `EACCES`. A rename returning any error models that case;
+    /// swallowing it (no io_error, exit 0) would be silent data loss - the
+    /// file the user asked to update would simply not be updated.
+    #[test]
+    fn handle_delayed_updates_flags_error_on_rename_failure() {
+        use crate::generator::io_error_flags::IOERR_GENERAL;
+
+        let dir = test_support::create_tempdir();
+        let staging_dir = dir.path().join(".~tmp~");
+        fs::create_dir(&staging_dir).unwrap();
+
+        // Create one valid staged file and one that points to a missing source.
+        let staged_good = staging_dir.join("good.txt");
+        fs::write(&staged_good, b"good").unwrap();
+        let staged_bad = PathBuf::from("/nonexistent/path/.~tmp~/bad.txt");
+
+        let final_good = dir.path().join("good.txt");
+        let final_bad = PathBuf::from("/nonexistent/path/bad.txt");
+
+        let delayed = vec![
+            (staged_bad, final_bad),
+            (staged_good.clone(), final_good.clone()),
+        ];
+
+        // Should not panic or abort, but must report the failed rename.
+        let io_error = handle_delayed_updates(&delayed, None);
+
+        assert_eq!(
+            io_error & IOERR_GENERAL,
+            IOERR_GENERAL,
+            "a failed delayed rename must set IOERR_GENERAL so the transfer \
+             exits 23 (RERR_PARTIAL) instead of silently reporting success"
+        );
+
+        // The good file should still be renamed successfully (sweep continues).
+        assert_eq!(fs::read_to_string(&final_good).unwrap(), "good");
+        assert!(!staged_good.exists());
+    }
+
+    /// Verifies a fully successful sweep returns 0, so a clean
+    /// `--delay-updates` finalization leaves the exit code untouched.
+    #[test]
+    fn handle_delayed_updates_success_returns_zero() {
+        let dir = test_support::create_tempdir();
+        let staging_dir = dir.path().join(".~tmp~");
+        fs::create_dir(&staging_dir).unwrap();
+
+        let staged = staging_dir.join("a.txt");
+        fs::write(&staged, b"content").unwrap();
+        let final_path = dir.path().join("a.txt");
+
+        let io_error = handle_delayed_updates(&[(staged, final_path)], None);
+
+        assert_eq!(
+            io_error, 0,
+            "a successful sweep must not flag any I/O error"
+        );
+    }
+
+    /// Verifies the sweep handles an empty delayed list gracefully and
+    /// reports no error.
+    #[test]
+    fn handle_delayed_updates_empty_is_noop() {
+        assert_eq!(handle_delayed_updates(&[], None), 0);
+    }
+
+    /// Verifies that `handle_delayed_updates` backs up a pre-existing
+    /// destination file before renaming the staged file into place when a
+    /// `BackupConfig` is supplied.
+    ///
+    /// This is the receiver-side equivalent of upstream
+    /// `receiver.c:431-432 make_backup(fname, False)` -> `backup.c:make_backup`
+    /// which renames the existing file out of the way and emits the
+    /// `backed up X to Y` info_log via `INFO_GTE(BACKUP, 1)` at
+    /// `backup.c:352-353`. Upstream `testsuite/backup.test:43,56` greps for
+    /// that exact line under `--info=BACKUP --delay-updates` so the rename
+    /// must fire before the staged file replaces the destination.
+    #[test]
+    fn handle_delayed_updates_backs_up_existing_destination() {
+        use crate::disk_commit::BackupConfig;
+        use std::ffi::OsString;
+
+        let dir = test_support::create_tempdir();
+        let dest_root = dir.path();
+        let backup_root = dest_root.join("bak");
+        fs::create_dir(&backup_root).unwrap();
+
+        let staging_dir = dest_root.join(".~tmp~");
+        fs::create_dir(&staging_dir).unwrap();
+        let staged = staging_dir.join("name1");
+        fs::write(&staged, b"new-content").unwrap();
+
+        let final_path = dest_root.join("name1");
+        fs::write(&final_path, b"old-content").unwrap();
+
+        let backup_config = BackupConfig {
+            dest_dir: dest_root.to_path_buf(),
+            backup_dir: Some(backup_root.clone()),
+            suffix: OsString::from("~"),
+        };
+
+        handle_delayed_updates(&[(staged.clone(), final_path.clone())], Some(backup_config));
+
+        assert_eq!(
+            fs::read_to_string(&final_path).unwrap(),
+            "new-content",
+            "staged file must replace destination after backup"
+        );
+        // upstream: backup.c::get_backup_name() appends the configured
+        // suffix even when backup_dir is set. `compute_backup_path` mirrors
+        // that semantic (see `compute_backup_path_with_backup_dir` in
+        // engine::local_copy::tests::executor_file_operations).
+        let backup_path = backup_root.join("name1~");
+        assert_eq!(
+            fs::read_to_string(&backup_path).unwrap(),
+            "old-content",
+            "pre-existing destination must be renamed into backup-dir before \
+             the staged file is renamed into place"
+        );
+        assert!(!staged.exists(), "staging file should be moved out");
+        assert!(
+            !staging_dir.exists(),
+            "empty .~tmp~ dir should be removed after sweep"
+        );
+    }
+
+    /// Verifies the backup step is skipped when no existing destination is
+    /// present, matching upstream `backup.c:make_backup()` which returns
+    /// early when `lstat(fname)` reports `ENOENT`.
+    #[test]
+    fn handle_delayed_updates_no_backup_when_dest_missing() {
+        use crate::disk_commit::BackupConfig;
+        use std::ffi::OsString;
+
+        let dir = test_support::create_tempdir();
+        let dest_root = dir.path();
+        let backup_root = dest_root.join("bak");
+        fs::create_dir(&backup_root).unwrap();
+
+        let staging_dir = dest_root.join(".~tmp~");
+        fs::create_dir(&staging_dir).unwrap();
+        let staged = staging_dir.join("name1");
+        fs::write(&staged, b"only-content").unwrap();
+
+        let final_path = dest_root.join("name1");
+
+        let backup_config = BackupConfig {
+            dest_dir: dest_root.to_path_buf(),
+            backup_dir: Some(backup_root.clone()),
+            suffix: OsString::from("~"),
+        };
+
+        handle_delayed_updates(&[(staged.clone(), final_path.clone())], Some(backup_config));
+
+        assert_eq!(fs::read_to_string(&final_path).unwrap(), "only-content");
+        assert!(
+            !backup_root.join("name1").exists(),
+            "no backup file should be created when destination did not exist"
+        );
+    }
+
+    /// Mirrors upstream `testsuite/backup.test:27-33` (`--no-whole-file
+    /// --backup` without `--backup-dir`). With `backup_dir = None` and a
+    /// `~` suffix, the existing destination must be renamed alongside the
+    /// original (`name1` -> `name1~`), and the staged update must land at
+    /// the original path. Upstream emits `backed up name1 to name1~`.
+    #[test]
+    fn handle_delayed_updates_backs_up_in_place_with_suffix_only() {
+        use crate::disk_commit::BackupConfig;
+        use std::ffi::OsString;
+
+        let dir = test_support::create_tempdir();
+        let dest_root = dir.path();
+
+        let staging_dir = dest_root.join(".~tmp~");
+        fs::create_dir(&staging_dir).unwrap();
+        let staged = staging_dir.join("name1");
+        fs::write(&staged, b"new-content").unwrap();
+
+        let final_path = dest_root.join("name1");
+        fs::write(&final_path, b"old-content").unwrap();
+
+        let backup_config = BackupConfig {
+            dest_dir: dest_root.to_path_buf(),
+            backup_dir: None,
+            suffix: OsString::from("~"),
+        };
+
+        handle_delayed_updates(&[(staged.clone(), final_path.clone())], Some(backup_config));
+
+        assert_eq!(
+            fs::read_to_string(&final_path).unwrap(),
+            "new-content",
+            "staged file must replace destination after in-place backup"
+        );
+        let backup_path = dest_root.join("name1~");
+        assert_eq!(
+            fs::read_to_string(&backup_path).unwrap(),
+            "old-content",
+            "pre-existing destination must be renamed to <name><suffix> in \
+             the same directory when no --backup-dir is set"
+        );
+    }
+
+    /// Mirrors upstream `testsuite/backup.test:38-45` (`--backup-dir=bakdir`
+    /// with nested source path `deep/name1`). The backup hierarchy must
+    /// mirror the source layout: `deep/name1` -> `bakdir/deep/name1~`.
+    /// Upstream's `copy_valid_path()` creates missing parents; oc-rsync's
+    /// `handle_delayed_updates` relies on `create_dir_all(parent)` for the
+    /// same effect.
+    #[test]
+    fn handle_delayed_updates_creates_intermediate_backup_dirs() {
+        use crate::disk_commit::BackupConfig;
+        use std::ffi::OsString;
+
+        let dir = test_support::create_tempdir();
+        let dest_root = dir.path();
+        let backup_root = dest_root.join("bak");
+        fs::create_dir(&backup_root).unwrap();
+
+        let deep_dest = dest_root.join("deep");
+        fs::create_dir(&deep_dest).unwrap();
+        let final_path = deep_dest.join("name1");
+        fs::write(&final_path, b"old-content").unwrap();
+
+        let staging_dir = dest_root.join(".~tmp~");
+        fs::create_dir(&staging_dir).unwrap();
+        let staged = staging_dir.join("name1");
+        fs::write(&staged, b"new-content").unwrap();
+
+        let backup_config = BackupConfig {
+            dest_dir: dest_root.to_path_buf(),
+            backup_dir: Some(backup_root.clone()),
+            suffix: OsString::from("~"),
+        };
+
+        handle_delayed_updates(&[(staged.clone(), final_path.clone())], Some(backup_config));
+
+        let backup_path = backup_root.join("deep").join("name1~");
+        assert!(
+            backup_path.exists(),
+            "backup_dir must mirror the source hierarchy: {} should exist",
+            backup_path.display()
+        );
+        assert_eq!(
+            fs::read_to_string(&backup_path).unwrap(),
+            "old-content",
+            "nested backup must carry the pre-existing destination content"
+        );
+        assert_eq!(
+            fs::read_to_string(&final_path).unwrap(),
+            "new-content",
+            "staged file must reach the nested destination path"
+        );
+    }
+
+    /// Mirrors upstream `testsuite/backup.test:43` regex `backed up $fn
+    /// to .*/$fn$` - when `--backup-dir` is set and `--suffix` is left at
+    /// its `--backup-dir` default (empty string), the backup path has NO
+    /// suffix appended. Upstream's `stringjoin(rel, remainder, fname,
+    /// backup_suffix, NULL)` collapses to just `bakdir/path/name` when
+    /// `backup_suffix == ""`.
+    #[test]
+    fn handle_delayed_updates_backup_dir_with_empty_suffix() {
+        use crate::disk_commit::BackupConfig;
+        use std::ffi::OsString;
+
+        let dir = test_support::create_tempdir();
+        let dest_root = dir.path();
+        let backup_root = dest_root.join("bak");
+        fs::create_dir(&backup_root).unwrap();
+
+        let staging_dir = dest_root.join(".~tmp~");
+        fs::create_dir(&staging_dir).unwrap();
+        let staged = staging_dir.join("name1");
+        fs::write(&staged, b"new-content").unwrap();
+
+        let final_path = dest_root.join("name1");
+        fs::write(&final_path, b"old-content").unwrap();
+
+        let backup_config = BackupConfig {
+            dest_dir: dest_root.to_path_buf(),
+            backup_dir: Some(backup_root.clone()),
+            suffix: OsString::from(""),
+        };
+
+        handle_delayed_updates(&[(staged.clone(), final_path.clone())], Some(backup_config));
+
+        let suffixed = backup_root.join("name1~");
+        assert!(
+            !suffixed.exists(),
+            "empty suffix must NOT append `~` (would diverge from upstream \
+             default when --backup-dir is set without explicit --suffix)"
+        );
+        let backup_path = backup_root.join("name1");
+        assert_eq!(
+            fs::read_to_string(&backup_path).unwrap(),
+            "old-content",
+            "with empty suffix, backup path is bakdir/<name> verbatim"
+        );
+        assert_eq!(fs::read_to_string(&final_path).unwrap(), "new-content");
+    }
+
+    /// Mirrors upstream `testsuite/backup.test:28,42,55` which iterate
+    /// `for fn in deep/name1 deep/name2; do ...` - a single `--backup`
+    /// invocation must back up every modified file in one delayed-updates
+    /// sweep, with each backup honoring its own source path.
+    #[test]
+    fn handle_delayed_updates_backs_up_multiple_files_in_one_sweep() {
+        use crate::disk_commit::BackupConfig;
+        use std::ffi::OsString;
+
+        let dir = test_support::create_tempdir();
+        let dest_root = dir.path();
+        let backup_root = dest_root.join("bak");
+        fs::create_dir(&backup_root).unwrap();
+
+        let staging_dir = dest_root.join(".~tmp~");
+        fs::create_dir(&staging_dir).unwrap();
+
+        let final_a = dest_root.join("name1");
+        let final_b = dest_root.join("name2");
+        fs::write(&final_a, b"old-a").unwrap();
+        fs::write(&final_b, b"old-b").unwrap();
+
+        let staged_a = staging_dir.join("name1");
+        let staged_b = staging_dir.join("name2");
+        fs::write(&staged_a, b"new-a").unwrap();
+        fs::write(&staged_b, b"new-b").unwrap();
+
+        let backup_config = BackupConfig {
+            dest_dir: dest_root.to_path_buf(),
+            backup_dir: Some(backup_root.clone()),
+            suffix: OsString::from("~"),
+        };
+
+        handle_delayed_updates(
+            &[
+                (staged_a.clone(), final_a.clone()),
+                (staged_b.clone(), final_b.clone()),
+            ],
+            Some(backup_config),
+        );
+
+        assert_eq!(fs::read_to_string(&final_a).unwrap(), "new-a");
+        assert_eq!(fs::read_to_string(&final_b).unwrap(), "new-b");
+        assert_eq!(
+            fs::read_to_string(backup_root.join("name1~")).unwrap(),
+            "old-a",
+            "every file in the sweep must be backed up independently"
+        );
+        assert_eq!(
+            fs::read_to_string(backup_root.join("name2~")).unwrap(),
+            "old-b",
+            "every file in the sweep must be backed up independently"
+        );
+    }
+
+    /// Verifies that staged files in `.~tmp~/` persist as valid partials when
+    /// the sweep is never called (simulating an interrupted transfer).
+    ///
+    /// This is the core invariant for `--delay-updates` interrupt safety:
+    /// on interrupt, `handle_delayed_updates()` is skipped (the `?` operator
+    /// propagates the error before reaching the sweep call in `pipelined.rs`),
+    /// leaving staged files intact for the next resume attempt.
+    ///
+    /// upstream: receiver.c:584-585 - handle_delayed_updates() only after
+    /// successful completion of both transfer phases.
+    #[test]
+    fn interrupt_skips_sweep_files_persist_in_staging() {
+        let dir = test_support::create_tempdir();
+        let staging_dir = dir.path().join(".~tmp~");
+        fs::create_dir(&staging_dir).unwrap();
+
+        // Create staged files as if commit_file() placed them there.
+        let staged_a = staging_dir.join("a.txt");
+        let staged_b = staging_dir.join("b.txt");
+        fs::write(&staged_a, b"staged-a").unwrap();
+        fs::write(&staged_b, b"staged-b").unwrap();
+
+        let final_a = dir.path().join("a.txt");
+        let final_b = dir.path().join("b.txt");
+
+        // Do NOT call handle_delayed_updates - simulating interrupt.
+        // Verify files remain in staging.
+        assert!(staged_a.exists(), "staged file a must persist");
+        assert!(staged_b.exists(), "staged file b must persist");
+        assert!(!final_a.exists(), "final path a must not exist");
+        assert!(!final_b.exists(), "final path b must not exist");
+
+        // Verify the staged content is valid (usable for resume).
+        assert_eq!(fs::read(&staged_a).unwrap(), b"staged-a");
+        assert_eq!(fs::read(&staged_b).unwrap(), b"staged-b");
+
+        // Now verify that a subsequent resume (calling the sweep) works.
+        let delayed = vec![
+            (staged_a.clone(), final_a.clone()),
+            (staged_b.clone(), final_b.clone()),
+        ];
+        handle_delayed_updates(&delayed, None);
+
+        assert!(final_a.exists());
+        assert!(final_b.exists());
+        assert_eq!(fs::read_to_string(&final_a).unwrap(), "staged-a");
+        assert_eq!(fs::read_to_string(&final_b).unwrap(), "staged-b");
+    }
+}

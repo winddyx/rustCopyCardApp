@@ -280,6 +280,7 @@ fn run(cli: Cli) -> Result<i32> {
     // ---------- 阶段 3：经外部拷贝引擎复制 ----------
     // 总数拿到后才能计算百分比，因此在这一步才告诉进度行。
     view.set_total(manifest.total_bytes);
+    view.set_files(manifest.files.len());
     view.set_phase(Phase::Copy);
 
     // 统一以 `/` 拼接相对路径片段，保证 Windows 上子目录排除规则也能被拷贝引擎正确匹配。
@@ -302,14 +303,8 @@ fn run(cli: Cli) -> Result<i32> {
         exclude: skipped_rels,
     };
     let observers = {
-        let stats_for_name = Arc::clone(&stats);
         let stats_for_bytes = Arc::clone(&stats);
         Observers {
-            on_file: Box::new(move |path| {
-                if let Some(name) = path.file_name() {
-                    stats_for_name.set_current(name.to_string_lossy().into_owned());
-                }
-            }),
             on_bytes: Box::new(move |bytes, transferred_file| {
                 stats_for_bytes
                     .copied_bytes

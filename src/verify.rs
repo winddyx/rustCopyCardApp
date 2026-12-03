@@ -187,6 +187,8 @@ pub fn run(
             &mut dst_buf,
         );
         report.checked_bytes += checked_bytes;
+        // 文件计数按“处理完”统计：通过、缺失、不一致和读取失败都算一个。
+        stats.verified_files.fetch_add(1, Ordering::Relaxed);
         let failed = match outcome {
             Outcome::Matched => {
                 report.matched += 1;
@@ -224,7 +226,6 @@ fn verify_one(
     dst_buf: &mut [u8],
 ) -> (Outcome, u64) {
     let rel = entry.rel.display();
-    stats.set_current(entry.rel.file_name().to_string_lossy().into_owned());
     let src = source.join(entry.rel.as_path());
     let dst = target.join(entry.rel.as_path());
 

@@ -1,7 +1,7 @@
-//! 各工作线程共享的运行状态：原子字节计数、有上限的失败列表、取消标志和当前文件名。
+//! 各工作线程共享的运行状态：原子字节/文件计数、有上限的失败列表和取消标志。
 
 // 这里同时用到原子类型和互斥锁，原因是两类数据的需求不同：
-// 计数器只做加法，用原子变量最快；字符串列表和当前文件名需要整体读写，
+// 计数器只做加法，用原子变量最快；失败样例列表需要整体读写，
 // 用 `Mutex` 保护更简单。
 
 // 三个原子类型分别承载 64 位、机器字大小的无符号整数和一个布尔标志；
@@ -66,6 +66,8 @@ pub struct Stats {
     pub hashed_bytes: AtomicU64,
     /// 实际复制的普通文件数（被跳过的文件不计）。
     pub copied_files: AtomicUsize,
+    /// 校验阶段已经处理完的文件数（成功、失败与缺失都算处理过）。
+    pub verified_files: AtomicUsize,
     // preflight 阶段因不可读而被跳过的文件数。
     pub files_skipped: AtomicUsize,
     /// Ctrl-C 置位的取消标志。
@@ -75,8 +77,6 @@ pub struct Stats {
     failure_total: AtomicUsize,
     // 下面几个字段需要整体读写，用 `Mutex` 保护。字段私有，只能通过方法访问，
     // 这样锁不会被外部忘记获取。
-    // 进度行显示的当前文件名。
-    current: Mutex<String>,
     // 失败记录本体。
     failures: Mutex<FailureLog>,
     /// 失败列表的上限（样例条数, 详情字节数），在构造时确定。
@@ -116,34 +116,14 @@ impl Stats {
             copied_bytes: AtomicU64::new(0),
             hashed_bytes: AtomicU64::new(0),
             copied_files: AtomicUsize::new(0),
+            verified_files: AtomicUsize::new(0),
             files_skipped: AtomicUsize::new(0),
             cancel: AtomicBool::new(false),
             failure_total: AtomicUsize::new(0),
-            // 空字符串表示"还没有当前文件"，进度行据此决定是否显示文件名。
-            current: Mutex::new(String::new()),
             // `FailureLog` 派生了 `Default`，这里用它构造零值。
             failures: Mutex::new(FailureLog::default()),
             failure_limits: (examples, detail_bytes),
         }
-    }
-
-    /// 更新"当前文件"。参数 `impl Into<String>` 让调用方传 `&str` 也能通过。
-    pub fn set_current(&self, name: impl Into<String>) {
-        // `lock()` 返回 `Result`：持锁线程 panic 会导致锁中毒（poisoned）。
-        // 进度显示不必为此中断，因此用 `if let Ok(...)` 忽略中毒的情况。
-        if let Ok(mut guard) = self.current.lock() {
-            // `*guard = ...` 通过 `DerefMut` 解引用到被保护的 `String` 再赋值；
-            // `guard` 必须声明为 `mut` 才能这样写。
-            *guard = name.into();
-        }
-    }
-
-    /// 读取当前文件名；取不到（锁中毒）时返回空串。
-    pub fn current(&self) -> String {
-        // 注意这里返回的是 `String` 的克隆：锁必须尽快释放，
-        // 不能把 `MutexGuard` 或它内部数据的引用交给调用方。
-        // 方法解析先尝试 `MutexGuard`，没有 `clone` 才自动解引用到 `String`。
-        self.current.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// 记录一次失败；计数不受上限约束，样例受上限约束。

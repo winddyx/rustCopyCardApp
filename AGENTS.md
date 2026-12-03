@@ -11,22 +11,25 @@
   repository; its `main` carries this line of work (`git push fork main`). Upstream
   nijaru/sy is never touched (no PRs, no issues, no feature requests).
 - Behaviour changes bump `Cargo.toml` and add `git tag -a vX.Y.Z`.
-- License: MIT (`LICENSE`, Copyright (c) 2026 winddyx). The external `oc-rsync` stays a
-  separate GPL-3.0-or-later program and is not vendored or linked here.
+- License: MIT (`LICENSE`, Copyright (c) 2026 winddyx). The vendored `oc-rsync` source
+  and the binaries built from it stay GPL-3.0-or-later, as separate programs; `rcca` must
+  not link the engine.
 
 ## Who does what
 
-- `src/engine/external.rs` resolves the engine: an executable `oc-rsync` in the directory
-  of the running `rcca` executable first, then an executable `rsync` from `PATH`. A
-  present but non-executable local `oc-rsync` is an error, not a silent fallback.
+- `src/engine/external.rs` resolves the engine: an executable whose name starts with
+  `oc-rsync` in the directory of the running `rcca` executable first, then an executable
+  `rsync` from `PATH`. The architecture suffix is ignored; multiple candidates are probed
+  with `--version`, exact `oc-rsync` first, and candidates for another architecture are
+  skipped. A present but non-executable local match is an error, not a silent fallback.
 - The engine is invoked as
   `-rlpt --delete --delay-updates --progress --out-format=%i %l %n <source>/ <target>`.
-  `-v` must not be used: `oc-rsync` does not handle it consistently. File names and byte
-  counts come from `--progress` plus `--out-format`.
+  `-v` must not be used: `oc-rsync` does not handle it consistently. Byte counts and
+  per-file records come from `--progress` plus `--out-format`; file names are not shown.
 - `src/engine/output.rs` parses the engine's stdout. Itemized lines (`%i %l %n`) produce
   created/updated/deleted counts and transferred bytes; progress lines produce live byte
-  increments; other lines are either a file name or chatter. Never forward the engine's
-  stdout to rcca's stderr.
+  increments; other lines are either a file name (only used to reset the byte baseline)
+  or chatter. Never forward the engine's stdout to rcca's stderr.
 - The source is passed by content (`<source>/`): the target receives the contents of the
   source directory, not an extra level named after it.
 - Mirror semantics are fixed: `--delete`, with no percentage cap. No switch exposes
@@ -65,19 +68,31 @@
   `--exclude` rules to the engine, so the file is not attempted and counts as exactly one
   problem. Escaping must cover `\ * ? [ ] { }`.
 
+## vendor/oc-rsync
+
+- Vendored from `oferchen/rsync` `v0.6.4` (commit `94226093b02650dde1e6f264dbfdf9f00716a078`).
+  Keep the full source because `make dist` builds the `oc-rsync` binary from it.
+- Four patches, documented in `vendor/oc-rsync/PATCHES.md`: acceptance of the outer
+  repository when finding the workspace root, pure-Rust `zlib-rs` defaults, no jemalloc on
+  musl, and no asm checksum backends on musl. Any vendor change updates `PATCHES.md` in the
+  same commit.
+- `oc-rsync` stays GPL-3.0-or-later (`vendor/oc-rsync/LICENSE`). It is a separate process;
+  `rcca` itself remains MIT and must not link it.
+
 ## Commands
 
 - `make dist`: wipes `dist/`, then builds five targets: `aarch64-apple-darwin`,
   `x86_64-pc-windows-gnu`, `x86_64-unknown-linux-musl`,
-  `armv7-unknown-linux-musleabihf`, `aarch64-unknown-linux-musl`. Artifacts are
-  `dist/rcca-macos-arm64`, `dist/rcca-windows-x64.exe`, `dist/rcca-linux-x64`,
-  `dist/rcca-linux-armv7`, `dist/rcca-linux-armv8`, plus `SHA256SUMS`.
-  The artifacts are only `rcca`; an `oc-rsync` binary is not built or shipped.
+  `armv7-unknown-linux-musleabihf`, `aarch64-unknown-linux-musl`. For each target it
+  builds both `rcca` and the vendored `oc-rsync` (`--no-default-features`, separate
+  `target/oc-rsync` dir). Artifacts are the five `dist/rcca-*` files, the five matching
+  `dist/oc-rsync-*` files and `SHA256SUMS`. All architectures land in one directory, and
+  rcca selects the runnable `oc-rsync-*` by prefix plus a `--version` probe.
 - Cross compiling needs the rustup targets above, Homebrew `mingw-w64` for Windows and
   `zig` for the musl Linux targets. `scripts/zig-cc.sh` / `scripts/zig-ar.sh` wrap zig as
   the C compiler and `rust-lld` links. armv7 additionally links an empty `libatomic.a`
   (ARMv7 has native 64-bit atomics) that the recipe creates under `target/armv7-support`.
-- `make test` (`cargo test`): 65 unit tests in `src/`, 32 integration tests in `tests/`
+- `make test` (`cargo test`): 67 unit tests in `src/`, 32 integration tests in `tests/`
   (`cli_flow.rs`, `failure_paths.rs`). Integration tests use whichever engine is installed
   on the test machine.
 - `make lint`: `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
@@ -110,7 +125,7 @@
 ## Terminal output (easiest place to break things)
 
 - Exactly one line, redrawn in place on stderr, no bars, no speed, no ETA:
-  `label  percentage  done/total  current file`.
+  `label  percentage  done/total bytes  done/total files`. No file name is shown.
 - Percentage denominator is twice the total source bytes: copy fills the first half,
   verification the second. The copy numerator grows from the engine's progress lines and
   is aligned to the manifest total when the copy ends; the verify numerator is bytes read,
@@ -120,8 +135,9 @@
   themselves (`ui::phase_bytes`), never the doubled percentage denominator: `COPY`
   measures copied bytes, `VERIFY` restarts at zero and measures verified bytes. Keep the
   two denominators separate.
-- Labels `SCAN` / `COPY` / `VERIFY` are padded to 6 columns, the file name starts at
-  column 8, over-long names are truncated from the start so the extension survives.
+- Labels `SCAN` / `COPY` / `VERIFY` are padded to 6 columns; the file-count column is the
+  last field. The copy count is `Stats::copied_files`, the verification count is
+  `Stats::verified_files`; both are capped at the manifest total.
 - stdout carries the summary only, so `rcca source target > log` is clean text. Without a
   TTY on stderr or with `--quiet`, nothing is drawn, no thread starts, stderr is empty.
 - The failure count in the result line comes from `Stats::failure_count()`, not from the

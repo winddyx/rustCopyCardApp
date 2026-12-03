@@ -1,10 +1,10 @@
 # rustCopyCardApp
 
 Camera card verification and copy tool, binary name `rcca`. The file copy is delegated to
-an external engine: an `oc-rsync` executable placed next to `rcca`, or the system `rsync`
-when there is none. Preflight checks, the source manifest, two-way simultaneous XXH64
-verification, the live progress line, the summary and the exit codes are handled by
-`rcca` itself.
+an external engine: an `oc-rsync` binary placed next to `rcca` (any architecture suffix is
+accepted), or the system `rsync` when there is none. Preflight checks, the source manifest,
+two-way simultaneous XXH64 verification, the live progress line, the summary and the exit
+codes are handled by `rcca` itself.
 
 ## Build
 
@@ -16,14 +16,22 @@ cargo build --release   # current platform only, binary at target/release/rcca
 No copy engine is linked into `rcca`; the engine is chosen at run time (see below), so
 building needs no `rsync` development files and no vendored engine source.
 
-`make dist` produces five artifacts plus `SHA256SUMS`:
+`make dist` produces five `rcca` artifacts, five matching `oc-rsync` artifacts and
+`SHA256SUMS`:
 
-- `dist/rcca-macos-arm64`: macOS arm64.
-- `dist/rcca-windows-x64.exe`: Windows x64 (PE32+, system DLLs only).
-- `dist/rcca-linux-x64`: Linux x86-64, static musl.
-- `dist/rcca-linux-armv7`: Linux ARMv7 hard-float (Raspberry Pi 2/3 in 32-bit mode), static musl.
-- `dist/rcca-linux-armv8`: Linux ARMv8 / aarch64, static musl.
-- `dist/SHA256SUMS`: SHA-256 of all five binaries, verify with `cd dist && shasum -a 256 -c SHA256SUMS`.
+- `dist/rcca-macos-arm64` / `dist/oc-rsync-macos-arm64`: macOS arm64.
+- `dist/rcca-windows-x64.exe` / `dist/oc-rsync-windows-x64.exe`: Windows x64.
+- `dist/rcca-linux-x64` / `dist/oc-rsync-linux-x64`: Linux x86-64, static musl.
+- `dist/rcca-linux-armv7` / `dist/oc-rsync-linux-armv7`: Linux ARMv7 hard-float
+  (Raspberry Pi 2/3 in 32-bit mode), static musl.
+- `dist/rcca-linux-armv8` / `dist/oc-rsync-linux-armv8`: Linux ARMv8 / aarch64, static musl.
+- `dist/SHA256SUMS`: SHA-256 of all ten binaries, verify with
+  `cd dist && shasum -a 256 -c SHA256SUMS`.
+
+`oc-rsync` is built from the vendored source under `vendor/oc-rsync` with
+`--no-default-features`; the four build patches needed for this repository are documented
+in `vendor/oc-rsync/PATCHES.md`. Both binaries are placed in the same directory, so the
+`rcca` artifact picks the matching `oc-rsync` by filename prefix.
 
 The three Linux binaries are fully static (no glibc, no OpenSSL shared library), so they
 run on any distribution. Cross toolchains needed on macOS:
@@ -36,8 +44,8 @@ brew install zig                            # C compiler/sysroot for the musl ta
 
 `scripts/zig-cc.sh` and `scripts/zig-ar.sh` wrap `zig` as the cross C compiler;
 `rust-lld` from the toolchain does the linking. Every `make dist` run wipes `dist/` first,
-so no stale artifact survives. The artifacts are only `rcca`; copy an `oc-rsync` binary
-next to them when you want the local engine instead of the system `rsync`.
+so no stale artifact survives. All five architectures land in the same directory; `rcca`
+ignores the ones it cannot execute.
 
 Other entry points: `make test` runs every test, `make lint` runs clippy plus the
 format check, `make clean` removes `target/` and `dist/`.
@@ -46,13 +54,17 @@ format check, `make clean` removes `target/` and `dist/`.
 
 The engine is resolved in this order:
 
-1. An executable file named `oc-rsync` (`oc-rsync.exe` on Windows) in the directory that
-   holds the running `rcca` executable.
+1. An executable whose file name starts with `oc-rsync` in the directory that holds the
+   running `rcca` executable. The architecture suffix is ignored: `oc-rsync`,
+   `oc-rsync-macos-arm64` and `oc-rsync-windows-x64.exe` all match.
 2. An executable named `rsync` (`rsync.exe` on Windows) found through `PATH`.
 
-A file with the local `oc-rsync` name that is not executable is reported as a copy failure
-instead of silently falling back to the system engine. If neither candidate exists the run
-fails with exit code 1 and says where the engine is expected.
+When the directory holds several prefixed candidates, the exact `oc-rsync` name wins,
+then the others are tried in name order with `--version`; candidates for another
+architecture are skipped. A matching file that is not executable is reported as a copy
+failure instead of silently falling back to the system engine. If neither an
+`oc-rsync` candidate nor a system `rsync` exists, the run fails with exit code 1 and says
+where the engine is expected.
 
 The engine is invoked with these arguments:
 
@@ -63,8 +75,8 @@ The engine is invoked with these arguments:
 `-rlpt` mirrors the contents recursively and keeps symlinks, permission bits and
 modification times without requiring root (`-o`/`-g` are deliberately not used). Excluded
 unreadable files are passed as literal anchored `--exclude` rules. `-v` is not used:
-`oc-rsync` does not handle it consistently, so file names and byte counts come from
-`--progress` and `--out-format` instead.
+`oc-rsync` does not handle it consistently, so byte counts and per-file records come
+from `--progress` and `--out-format` instead. rcca does not display file names.
 
 ## Usage
 
@@ -109,9 +121,9 @@ speed, no ETA:
 
 ```
 SCAN   128 files
-COPY     23%    5.1/11.0 GiB  A001_06140008_C008.mov
-VERIFY   75%    5.5/11.0 GiB  C7418.MP4
-VERIFY  100%   11.0/11.0 GiB  C7418.MP4
+COPY     23%    5.1/11.0 GiB  30/128
+VERIFY   75%    5.5/11.0 GiB  96/128
+VERIFY  100%   11.0/11.0 GiB  128/128
 ```
 
 - Phase labels `SCAN` / `COPY` / `VERIFY` are padded to 6 columns, so the file column
@@ -128,9 +140,10 @@ VERIFY  100%   11.0/11.0 GiB  C7418.MP4
   bytes, and verification restarts from zero and is measured in verified bytes (one side
   of the two reads). Numbers and denominator use the denominator's unit and a fixed width,
   so the digits never shift while the line is redrawn.
-- Only the file name is shown; over-long names are truncated from the start so the
-  extension survives. On a narrow terminal the file name is dropped first, then the byte
-  columns, leaving label and percentage.
+- The last column is the file count, `done/total`: during the copy it counts regular
+  files actually transferred; during verification it counts files already checked
+  (passed, failed or missing). No file name is shown. On a narrow terminal the count is
+  dropped first, then the byte columns, leaving label and percentage.
 - The label is dim, everything else uses the default colour. `--color auto|always|never`,
   default `auto` (checks `NO_COLOR`, `TERM=dumb` and whether stderr is a TTY).
 
@@ -169,8 +182,7 @@ Progress goes to stderr and stdout carries only the summary, so
 is given, nothing is drawn and no thread is started: stderr stays empty. The engine's own
 stdout is consumed by `rcca` and never forwarded.
 
-Both phases process files serially, so the line always shows the one file being worked
-on. Within each file during `VERIFY`, source and target are read and hashed simultaneously
+Both phases process files serially. Within each file during `VERIFY`, source and target are read and hashed simultaneously
 in two threads (`std::thread::scope`) to overlap reads across separate devices.
 
 ## Exit codes
@@ -219,12 +231,14 @@ make lint
 ```
 
 The integration tests run against the engine that is installed on the test machine
-(same-directory `oc-rsync` or system `rsync`).
+(same-directory `oc-rsync` or system `rsync`). `make test` reports 67 unit tests and 32
+integration tests.
 
 ## License
 
 MIT, see [LICENSE](LICENSE).
 
-The external `oc-rsync` binary is a separate program derived from
-[oferchen/rsync](https://github.com/oferchen/rsync) and is licensed under
-GPL-3.0-or-later; it is not part of this repository or of the `rcca` binary.
+The vendored copy engine under `vendor/oc-rsync` and the `oc-rsync-*` binaries built from
+it are derived from [oferchen/rsync](https://github.com/oferchen/rsync) v0.6.4 and are
+licensed under GPL-3.0-or-later (`vendor/oc-rsync/LICENSE`). They are separate programs:
+`rcca` itself stays MIT and does not link the engine.

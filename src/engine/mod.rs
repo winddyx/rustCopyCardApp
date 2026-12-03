@@ -43,9 +43,8 @@ pub struct CopyStats {
     pub bytes_transferred: u64,
 }
 
-/// 复制进度回调：用于通知界面当前正在处理的文件名以及已完成字节数。
+/// 复制进度回调：通知界面已经搬运的字节数与完成的常规文件数。
 pub struct Observers {
-    pub on_file: Box<dyn Fn(&Path) + Send + Sync>,
     pub on_bytes: Box<dyn Fn(u64, bool) + Send + Sync>,
 }
 
@@ -53,7 +52,6 @@ impl Observers {
     /// 空回调，不进行任何通知（适用于不需要实时进度的测试或静默调用）。
     pub fn noop() -> Self {
         Self {
-            on_file: Box::new(|_| {}),
             on_bytes: Box::new(|_, _| {}),
         }
     }

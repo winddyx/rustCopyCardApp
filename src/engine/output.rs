@@ -5,11 +5,9 @@
 //!
 //! - 条目行：11 列 itemize 标志、源文件长度、名字；用来统计新建、更新与删除。
 //! - 进度行：当前文件已完成的字节数；用来驱动界面的实时进度。
-//! - 其余行：引擎的提示语或当前文件名；提示语丢弃，文件名留作下一条进度行的标题。
+//! - 其余行：引擎的提示语或文件名；提示语丢弃，文件名只用来标记下一个文件的起点。
 //!
 //! 不向 rcca 的 stderr 转发引擎自己的输出，进度行始终只有 rcca 画的那一行。
-
-use std::path::Path;
 
 use super::{CopyStats, Observers};
 
@@ -19,10 +17,8 @@ pub struct Parser {
     stats: CopyStats,
     /// 当前文件上一条进度行报告的字节数，用于把绝对计数换算成增量。
     last_progress: u64,
-    /// 当前正在传输的文件名，已经通过 `on_file` 上报过。
-    current_name: Option<String>,
-    /// 引擎刚打印、还没等到进度行的文件名。
-    pending_name: Option<String>,
+    /// 是否已经进入某个文件的进度序列；名字行或文件切换时复位。
+    in_file: bool,
 }
 
 impl Parser {
@@ -45,9 +41,9 @@ impl Parser {
             return;
         }
         if !is_engine_chatter(line) {
-            // 引擎在进度行之前单独打印文件名。名字可能含空格，所以整行都保留。
-            self.pending_name = Some(line.to_string());
-            self.current_name = None;
+            // 引擎在进度行之前单独打印文件名。文件名本身不再显示，但这一行
+            // 标志着上一个文件结束、下一个文件开始，因此重置增量基线。
+            self.in_file = false;
             self.last_progress = 0;
         }
     }
@@ -79,20 +75,15 @@ impl Parser {
                 self.stats.files_updated += 1;
             }
             self.stats.bytes_transferred += item.size;
-            (observers.on_file)(Path::new(item.name));
             // 字节数由进度行增量累加；这里只登记“完成了一个常规文件”。
             (observers.on_bytes)(0, true);
         }
     }
 
     fn handle_progress(&mut self, bytes: u64, observers: &Observers) {
-        if self.current_name.is_none() {
-            // 没有文件名时仍要统计字节，只是不报空标题。
-            let name = self.pending_name.take().unwrap_or_default();
-            if !name.is_empty() {
-                (observers.on_file)(Path::new(&name));
-            }
-            self.current_name = Some(name);
+        if !self.in_file {
+            // 名字行之后的第一条进度行：从 0 开始累计这个文件的字节。
+            self.in_file = true;
             self.last_progress = 0;
         }
 
@@ -116,8 +107,6 @@ struct Itemized<'a> {
     flags: &'a str,
     /// `%l`：源条目的字节数，目录为目录项大小。
     size: u64,
-    /// `%n`：相对传输根的名字。
-    name: &'a str,
 }
 
 impl<'a> Itemized<'a> {
@@ -143,7 +132,6 @@ impl<'a> Itemized<'a> {
         Some(Self {
             flags,
             size: size.parse().ok()?,
-            name,
         })
     }
 }
@@ -217,25 +205,20 @@ fn is_engine_chatter(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use super::*;
 
     #[derive(Default)]
     struct Seen {
-        files: Arc<Mutex<Vec<String>>>,
         bytes: Arc<AtomicU64>,
         transferred: Arc<AtomicU64>,
     }
 
     fn observers(seen: &Seen) -> Observers {
-        let files = Arc::clone(&seen.files);
         let bytes = Arc::clone(&seen.bytes);
         let transferred = Arc::clone(&seen.transferred);
         Observers {
-            on_file: Box::new(move |path| {
-                files.lock().unwrap().push(path.display().to_string());
-            }),
             on_bytes: Box::new(move |n, done| {
                 bytes.fetch_add(n, Ordering::Relaxed);
                 if done {
@@ -281,10 +264,7 @@ mod tests {
         parser.feed(">f+++++++++ 8388608 a/MOV_0001.MP4", &obs);
 
         assert_eq!(seen.bytes.load(Ordering::Relaxed), 8_388_608);
-        assert_eq!(
-            seen.files.lock().unwrap().as_slice(),
-            ["a/MOV_0001.MP4", "a/MOV_0001.MP4"]
-        );
+        assert_eq!(seen.transferred.load(Ordering::Relaxed), 1);
         assert_eq!(parser.finish().bytes_transferred, 8_388_608);
     }
 
@@ -300,6 +280,20 @@ mod tests {
         parser.feed("  1,024  50% 1MB/s 0:00:00", &obs);
 
         assert_eq!(seen.bytes.load(Ordering::Relaxed), 4_096 + 1_024);
+    }
+
+    #[test]
+    fn a_duplicate_progress_line_adds_nothing() {
+        let seen = Seen::default();
+        let obs = observers(&seen);
+        let mut parser = Parser::new();
+
+        parser.feed("one.bin", &obs);
+        parser.feed("  4,096 100% 1MB/s 0:00:00", &obs);
+        // --delay-updates 下 oc-rsync 可能对同一个文件重复打印最后一行。
+        parser.feed("  4,096 100% 1MB/s 0:00:00", &obs);
+
+        assert_eq!(seen.bytes.load(Ordering::Relaxed), 4_096);
     }
 
     #[test]
@@ -319,7 +313,7 @@ mod tests {
             parser.feed(line, &obs);
         }
         parser.feed("         32,768B   0%       0B/s    0:00:00", &obs);
-        assert!(seen.files.lock().unwrap().is_empty());
+        assert_eq!(seen.bytes.load(Ordering::Relaxed), 32_768);
     }
 
     #[test]
