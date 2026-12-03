@@ -613,7 +613,7 @@ mod tests {
 
         let src = tempfile::tempdir().unwrap();
         let dst = tempfile::tempdir().unwrap();
-        // 0 字节的源文件与 0 字节的管道节点大小相同，sy 会跳过它，
+        // 0 字节的源文件与 0 字节的管道节点大小相同，引擎会跳过它，
         // 于是打开目标做哈希时会永久阻塞——类型检查必须在这之前拦下。
         fs::write(src.path().join("f.bin"), b"").unwrap();
         let fifo = dst.path().join("f.bin");

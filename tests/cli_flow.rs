@@ -129,8 +129,8 @@ fn copies_tree_and_verifies() {
 
 #[test]
 fn transfer_counts_files_not_directories() {
-    // sy counts directory entries in its own "created" figure, rcca counts transferred
-    // files only, so the two rows differ by the two directories here.
+    // The engine counts directory entries in its "created" figure, rcca counts
+    // transferred files only, so the two rows differ by the two directories here.
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
     write_file(src.path(), "a/b/one.bin", b"1");
@@ -141,7 +141,7 @@ fn transfer_counts_files_not_directories() {
     assert!(output.status.success(), "output: {stdout}");
     assert!(
         stdout.contains("  Copy       4 created"),
-        "two directories and two files, as sy counts them: {stdout}"
+        "two directories and two files, as the engine counts them: {stdout}"
     );
     assert!(
         stdout.contains("  Transfer   2 files · 3 B"),
@@ -318,7 +318,7 @@ fn symlinks_are_copied_but_not_verified() {
             .unwrap()
             .file_type()
             .is_symlink(),
-        "sy copies symlinks as links by default"
+        "the engine copies symlinks as links by default"
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -335,7 +335,7 @@ fn symlinks_are_copied_but_not_verified() {
 #[cfg(unix)]
 #[test]
 fn a_symlink_only_source_is_copied_and_never_verified() {
-    // 源里没有常规文件：清单为空，但 sy 仍要复制符号链接。
+    // 源里没有常规文件：清单为空，但拷贝引擎仍要复制符号链接。
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
     write_file(src.path(), "real.bin", b"data");
@@ -358,7 +358,7 @@ fn a_symlink_only_source_is_copied_and_never_verified() {
         stdout.contains("  Verify     0 files"),
         "nothing can be verified without regular files: {stdout}"
     );
-    // 提示语必须与实际行为一致：这一条只有在 sy 真的执行过之后才成立。
+    // 提示语必须与实际行为一致：这一条只有在拷贝引擎真的执行过之后才成立。
     assert!(
         stderr.contains("1 symlink is copied but not verified"),
         "the note follows the copy: {stderr}"

@@ -117,7 +117,7 @@ fn skip_unreadable_copies_the_rest() {
             "with --skip-unreadable only individual files may fail"
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        // 一个文件只算一个问题：sy 对同一个文件的失败由 preflight 的记录去重。
+        // 一个文件只算一个问题：不可读文件由 preflight 的记录统一计数。
         let listed: Vec<&str> = stdout
             .lines()
             .filter(|line| line.starts_with("    - "))
@@ -130,32 +130,36 @@ fn skip_unreadable_copies_the_rest() {
 
 #[cfg(unix)]
 #[test]
-fn a_symlinked_target_is_reported_not_verified() {
-    // 目标里放着自指符号链接时，rsync 不会跟随写入，rcca 必须退出 1 且保留现场。
-    // （verify 模块本身对符号链接目标的拒绝由单元测试 `verify::tests::a_symlinked_target_is_not_verified` 覆盖。）
+fn a_symlinked_target_is_replaced_not_followed() {
+    // 目标位置是一个指向别处的符号链接：引擎必须换掉链接本身，不能顺着它写进被指向的文件。
+    // （verify 模块对符号链接目标的拒绝由单元测试 `verify::tests::a_symlinked_target_is_not_verified` 覆盖。）
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
     let source_file = src.path().join("f.bin");
     fs::write(&source_file, b"AAAAA").unwrap();
+    let victim = outside.path().join("victim.bin");
+    fs::write(&victim, b"ORIGINAL").unwrap();
     let link = dst.path().join("f.bin");
-    std::os::unix::fs::symlink("f.bin", &link).unwrap();
-    let mtime =
-        filetime::FileTime::from_last_modification_time(&fs::metadata(&source_file).unwrap());
-    filetime::set_symlink_file_times(&link, mtime, mtime).unwrap();
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
 
     let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "output: {output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("copy failed"),
-        "a self-loop symlink in target must report a copy failure: {stderr}"
+        output.status.success(),
+        "a symlink in the target is replaced by a regular file: {output:?}"
     );
     assert!(
-        fs::symlink_metadata(&link)
+        !fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
             .is_symlink(),
-        "the link is left in place for the user to inspect"
+        "the final target entry must be the copied regular file"
+    );
+    assert_eq!(fs::read(&link).unwrap(), b"AAAAA");
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        b"ORIGINAL",
+        "the file behind the link must not be touched"
     );
 }
 
@@ -164,7 +168,7 @@ fn a_symlinked_target_is_reported_not_verified() {
 fn skip_unreadable_reports_a_nested_file_once() {
     use std::os::unix::fs::PermissionsExt;
 
-    // 多段相对路径：去重靠 `target_root.join(rel)`，嵌套路径也必须与 sy 的目标路径对上。
+    // 多段相对路径：去重靠 `target_root.join(rel)`，嵌套路径也必须与引擎的目标路径对上。
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
     write_file(src.path(), "100MEDIA/ok.bin", b"good");
@@ -198,7 +202,7 @@ fn skip_unreadable_reports_a_nested_file_once() {
 fn fail_fast_aborts_on_the_first_error() {
     use std::os::unix::fs::PermissionsExt;
 
-    // 默认不限错误数；--fail-fast 仍然映射成 sy 的 max_errors = 1，复制中途放弃。
+    // 引擎报错时整体中止；这里只检查失败信息与“不打印汇总”的约定。
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
     for name in ["a.bin", "b.bin", "c.bin"] {
@@ -268,7 +272,7 @@ fn a_fifo_in_the_source_fails_preflight() {
     write_file(src.path(), "real.bin", b"data");
     let fifo = src.path().join("pipe.fifo");
     let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    // 管道节点交给 sy 会被当作普通文件读取并永久阻塞，因此必须在 preflight 拒绝。
+    // 管道节点交给拷贝引擎会被当作普通文件读取并永久阻塞，因此必须在 preflight 拒绝。
     let created = unsafe { libc::mkfifo(path.as_ptr(), 0o644) };
     assert_eq!(created, 0, "could not create the fifo");
 

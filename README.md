@@ -1,10 +1,10 @@
 # rustCopyCardApp
 
-Camera card verification and copy tool, binary name `rcca`. Local mirror copying and
-directory traversal are delegated to the embedded
-[oferchen/rsync](https://github.com/oferchen/rsync) (`oc-rsync` v0.6.4, `crates/engine`);
-preflight checks, two-way simultaneous XXH64 verification, live progress, and summary
-reporting are handled by `rcca`.
+Camera card verification and copy tool, binary name `rcca`. The file copy is delegated to
+an external engine: an `oc-rsync` executable placed next to `rcca`, or the system `rsync`
+when there is none. Preflight checks, the source manifest, two-way simultaneous XXH64
+verification, the live progress line, the summary and the exit codes are handled by
+`rcca` itself.
 
 ## Build
 
@@ -13,9 +13,8 @@ make dist               # release build: wipe dist/, build every target, write c
 cargo build --release   # current platform only, binary at target/release/rcca
 ```
 
-`oc-rsync` is vendored as source in `vendor/oc-rsync` (v0.6.4, using pure-Rust `zlib-rs`
-and pure-Rust checksums without `asm` for clean cross compilation), so building needs no
-separate `rsync` installation.
+No copy engine is linked into `rcca`; the engine is chosen at run time (see below), so
+building needs no `rsync` development files and no vendored engine source.
 
 `make dist` produces five artifacts plus `SHA256SUMS`:
 
@@ -37,10 +36,35 @@ brew install zig                            # C compiler/sysroot for the musl ta
 
 `scripts/zig-cc.sh` and `scripts/zig-ar.sh` wrap `zig` as the cross C compiler;
 `rust-lld` from the toolchain does the linking. Every `make dist` run wipes `dist/` first,
-so no stale artifact survives.
+so no stale artifact survives. The artifacts are only `rcca`; copy an `oc-rsync` binary
+next to them when you want the local engine instead of the system `rsync`.
 
 Other entry points: `make test` runs every test, `make lint` runs clippy plus the
 format check, `make clean` removes `target/` and `dist/`.
+
+## Copy engine
+
+The engine is resolved in this order:
+
+1. An executable file named `oc-rsync` (`oc-rsync.exe` on Windows) in the directory that
+   holds the running `rcca` executable.
+2. An executable named `rsync` (`rsync.exe` on Windows) found through `PATH`.
+
+A file with the local `oc-rsync` name that is not executable is reported as a copy failure
+instead of silently falling back to the system engine. If neither candidate exists the run
+fails with exit code 1 and says where the engine is expected.
+
+The engine is invoked with these arguments:
+
+```
+-rlpt --delete --delay-updates --progress --out-format=%i %l %n <source>/ <target>
+```
+
+`-rlpt` mirrors the contents recursively and keeps symlinks, permission bits and
+modification times without requiring root (`-o`/`-g` are deliberately not used). Excluded
+unreadable files are passed as literal anchored `--exclude` rules. `-v` is not used:
+`oc-rsync` does not handle it consistently, so file names and byte counts come from
+`--progress` and `--out-format` instead.
 
 ## Usage
 
@@ -63,8 +87,8 @@ verifies nothing and reports `0/0 passed`.
 
 - `--keep-source-name`: keep the source directory name in the target layout.
 - `--skip-unreadable`: carry on past unreadable source files instead of failing the
-  preflight. Each such file is excluded from the `oc-rsync` copy via literal filter rules,
-  listed once as a problem (with the reason the open failed), and the run exits 1.
+  preflight. Each such file is excluded from the copy via a literal filter rule, listed
+  once as a problem (with the reason the open failed), and the run exits 1.
 - `--force`: continue even when the target looks too small.
 - `--fail-fast`: stop verification on the first failure (copy errors already abort
   immediately).
@@ -94,7 +118,8 @@ VERIFY  100%   11.0/11.0 GiB  C7418.MP4
   starts at column 8 and never moves when the phase changes.
 - The percentage covers the whole run: the denominator is twice the total source bytes,
   the copy fills the first half and verification the second. During the copy the
-  numerator grows in real time with transferred and reused bytes; during verification it
+  numerator grows in real time with the bytes reported by the engine's `--progress`
+  lines, and is aligned to the manifest total when the copy ends; during verification it
   grows with the bytes actually read (both sides are read, so that count is halved). A
   fully successful run ends with the numerator equal to the denominator. When the
   denominator is 0 (every source file is empty) the percentage column shows `-`.
@@ -124,34 +149,34 @@ DST  /backup/card-01
 ```
 
 `Files` is the manifest (elapsed time at the end), `Copy` is the engine's accounting
-(including directory entries), `Transfer` counts the regular files actually moved
-(finished transfers only, symlinks excluded), and `Verify` reports the files checked,
-their total size and how many passed; a file that was never hashed (target missing,
-source changed) contributes nothing to that size. On failure the last line becomes
-`! Failed: N problems, listed below` with an indented list of up to 20 examples; the
-number is the real total, so `--verbose` is the way to see them all. On Ctrl-C it becomes
-`! Interrupted: …` and the exit code is 130.
+(`created` includes directory and symlink entries), `Transfer` counts the regular files
+actually moved (finished transfers only, symlinks excluded), and `Verify` reports the
+files checked, their total size and how many passed; a file that was never hashed (target
+missing, source changed) contributes nothing to that size. On failure the last line
+becomes `! Failed: N problems, listed below` with an indented list of up to 20 examples;
+the number is the real total, so `--verbose` is the way to see them all. On Ctrl-C it
+becomes `! Interrupted: …` and the exit code is 130.
 
-Symbolic links in the source are copied as links by `oc-rsync` but are not verified (`rcca`
-can only hash regular files); a one-line note on stderr (suppressed by `--quiet`) says so
-instead of letting them disappear from the counts.
+Symbolic links in the source are copied as links but are not verified (`rcca` can only
+hash regular files); a one-line note on stderr (suppressed by `--quiet`) says so instead
+of letting them disappear from the counts.
 
 Special files (fifos, sockets, device nodes) are refused by the preflight with exit
 code 3, naming the first one. Remove the file from the source and run again.
 
 Progress goes to stderr and stdout carries only the summary, so
 `rcca source target > log.txt` yields clean text. When stderr is not a TTY or `--quiet`
-is given, nothing is drawn and no thread is started: stderr stays empty.
+is given, nothing is drawn and no thread is started: stderr stays empty. The engine's own
+stdout is consumed by `rcca` and never forwarded.
 
-Both phases process files serially (`job=1`), so the line always shows the one file being
-worked on. Within each file during `VERIFY`, source and target are read and hashed
-simultaneously in two threads (`std::thread::scope`) to overlap reads across separate
-devices.
+Both phases process files serially, so the line always shows the one file being worked
+on. Within each file during `VERIFY`, source and target are read and hashed simultaneously
+in two threads (`std::thread::scope`) to overlap reads across separate devices.
 
 ## Exit codes
 
 - 0: copy and verification both succeeded.
-- 1: copy failure or verification failure.
+- 1: copy failure or verification failure (including a missing or unusable copy engine).
 - 2: usage error (source equals or nests with the target, unknown option, ...).
 - 3: preflight failure (source unusable, not enough space, 4 GiB cap on FAT, unreadable
   source file, special file in the source, path rule conflict, target not writable).
@@ -159,21 +184,26 @@ devices.
 
 ## Behaviour notes
 
-- `oc-rsync` runs with `.delay_updates(true)` (`TempFileRename` on macOS/Windows,
-  `O_TMPFILE` anonymous staging on Linux): files are staged into `.~tmp~` and atomically
-  renamed upon completion, so the target never holds a final name with half the content.
-- Ctrl-C is not intercepted during the copy: the signal terminates the process and may
-  leave `.~tmp~` temp files behind, clean them with `--clean-stale`. Only the
-  verification phase installs a handler: the first Ctrl-C stops after the file being
-  hashed (summary printed, exit code 130), a second one ends the process at once with 130
-  and no summary. Verification only checks the flag between files, so the second signal
-  is the way out of a long single-file hash.
+- `--delay-updates` stages every new file in a `.~tmp~` holding directory and renames it
+  into place only after the transfer completes, so the target never holds a final name
+  with half the content. A copy that is killed can leave `.~tmp~` entries behind; remove
+  them with `--clean-stale`. Files skipped because they are unchanged are left in place.
+- A non-zero exit from the engine aborts the run with exit code 1 and prints the engine's
+  stderr; no summary is printed in that case.
+- Ctrl-C is not intercepted during the copy: the signal ends `rcca` and reaches the engine,
+  which may leave `.~tmp~` temp files behind. Only the verification phase installs a
+  handler: the first Ctrl-C stops after the file being hashed (summary printed, exit code
+  130), a second one ends the process at once with 130 and no summary. Verification only
+  checks the flag between files, so the second signal is the way out of a long single-file
+  hash.
 - Verification compares the XXH64 of source and target from `rcca`'s own manifest, and both
   sides must be regular files: a target that is a symlink, directory or fifo is reported
-  as a problem instead of being hashed through. Mismatching target files are deleted by
-  default, `--keep-bad` quarantines them, so a final file name always means "verified".
-- Symbolic links are copied as links by `oc-rsync` but are not verified (only regular files are).
-- Metadata: `oc-rsync` keeps modification times (`-t`) and permission bits (`-p`).
+  as a problem instead of being hashed through. The copy engine replaces a symlink at the
+  target path with the copied file instead of writing through it. Mismatching target files
+  are deleted by default, `--keep-bad` quarantines them, so a final file name always means
+  "verified".
+- Symbolic links are copied as links but are not verified (only regular files are).
+- Metadata: modification times (`-t`) and permission bits (`-p`) are preserved.
 - The free-space preflight assumes a full copy (102% of the source bytes plus 64 MiB), so
   a re-run into a nearly full target can be refused even though most files will be
   skipped; `--force` overrides it. On platforms where `rcca` cannot read the volume (the
@@ -188,10 +218,13 @@ make test
 make lint
 ```
 
+The integration tests run against the engine that is installed on the test machine
+(same-directory `oc-rsync` or system `rsync`).
+
 ## License
 
-GPL-3.0-or-later, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
 
-The embedded copy engine under `vendor/oc-rsync` is derived from
-[oferchen/rsync](https://github.com/oferchen/rsync) v0.6.4, licensed under
-GPL-3.0-or-later (`vendor/oc-rsync/LICENSE`).
+The external `oc-rsync` binary is a separate program derived from
+[oferchen/rsync](https://github.com/oferchen/rsync) and is licensed under
+GPL-3.0-or-later; it is not part of this repository or of the `rcca` binary.

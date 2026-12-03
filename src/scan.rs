@@ -9,8 +9,6 @@ use std::path::Path;
 // 时间类型用于记录并复核修改时间。
 use std::time::{Duration, SystemTime};
 
-use oc_rsync_engine::walk::{WalkConfig, WalkdirWalker};
-
 // 复用 paths 模块的规则检查，避免同一套判断写两遍。
 use crate::paths::{looks_like_tmp, path_problems, windows_name_problems, RelPath};
 
@@ -41,7 +39,7 @@ pub struct Manifest {
     pub files: Vec<Entry>,
     // 文件大小之和，用于进度分母与剩余空间检查。
     pub total_bytes: u64,
-    // 被跳过的符号链接数：oc-rsync 会复制它们，但 rcca 无法校验。
+    // 被跳过的符号链接数：拷贝引擎会复制它们，但 rcca 无法校验。
     pub skipped_symlinks: usize,
     // 特殊文件数（管道、套接字、设备节点）：preflight 直接拒绝，这里只用于给出原因。
     pub skipped_special: usize,
@@ -90,7 +88,7 @@ pub fn scan(root: &Path, target_root: &Path) -> io::Result<Manifest> {
     scan_with_progress(root, target_root, &mut |_| {})
 }
 
-/// 与 `scan` 相同，复用 `oc_rsync_engine::walk::WalkdirWalker`（不跟随符号链接）遍历，
+/// 与 `scan` 相同，用标准库递归遍历（不跟随符号链接），
 /// 每扫描 256 个条目回调一次已收集的文件数。
 pub fn scan_with_progress(
     // 源根目录，已规范化。
@@ -102,73 +100,101 @@ pub fn scan_with_progress(
 ) -> io::Result<Manifest> {
     let mut manifest = Manifest::default();
     let mut seen = 0usize;
-    let walker = WalkdirWalker::new(root, WalkConfig::default().follow_symlinks(false));
+    // 显式栈代替递归：目录很深时不会耗尽调用栈，也不依赖第三方遍历库。
+    let mut pending = vec![root.to_path_buf()];
 
-    for item in walker {
-        let entry = match item {
-            Ok(e) => e,
-            Err(err) => {
-                manifest.errors.push(format!("{err}"));
-                continue;
-            }
-        };
-
-        let child_rel = match entry.path().strip_prefix(root) {
-            Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
-            Ok(_) => continue,
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
             Err(err) => {
                 manifest.errors.push(format!(
-                    "cannot compute relative path for {}: {err}",
-                    entry.path().display()
+                    "cannot read directory {}: {err}",
+                    directory.display()
                 ));
                 continue;
             }
         };
-
-        let meta = entry.metadata();
-        let file_type = entry.file_type();
-        // 符号链接会被 oc-rsync 复制，但 rcca 无法对它计算哈希，因此计入跳过而不是静默丢弃。
-        if file_type.is_symlink() {
-            manifest.skipped_symlinks += 1;
-            continue;
-        }
-        let rel = match RelPath::new(child_rel) {
-            Ok(r) => r,
-            Err(err) => {
-                manifest.conflicts.push(err);
+        for item in entries {
+            let entry = match item {
+                Ok(entry) => entry,
+                Err(err) => {
+                    manifest.errors.push(format!("{err}"));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let child_rel = match path.strip_prefix(root) {
+                Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
+                Ok(_) => continue,
+                Err(err) => {
+                    manifest.errors.push(format!(
+                        "cannot compute relative path for {}: {err}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(err) => {
+                    manifest
+                        .errors
+                        .push(format!("cannot read the type of {}: {err}", path.display()));
+                    continue;
+                }
+            };
+            // 符号链接会被拷贝引擎复制，但 rcca 无法对它计算哈希，因此计入跳过而不是静默丢弃。
+            if file_type.is_symlink() {
+                manifest.skipped_symlinks += 1;
                 continue;
             }
-        };
-        if let Some(problem) = path_problems(rel.as_path(), target_root) {
-            manifest.conflicts.push(problem);
-        }
-        if let Some(problem) = windows_name_problems(rel.as_path()) {
-            manifest.conflicts.push(problem);
-        }
-        if looks_like_tmp(rel.file_name()) {
-            manifest.conflicts.push(format!(
-                "source file name collides with the reserved temp file pattern: {}",
-                rel.display()
-            ));
-        }
+            let rel = match RelPath::new(child_rel) {
+                Ok(r) => r,
+                Err(err) => {
+                    manifest.conflicts.push(err);
+                    continue;
+                }
+            };
+            if let Some(problem) = path_problems(rel.as_path(), target_root) {
+                manifest.conflicts.push(problem);
+            }
+            if let Some(problem) = windows_name_problems(rel.as_path()) {
+                manifest.conflicts.push(problem);
+            }
+            if looks_like_tmp(rel.file_name()) {
+                manifest.conflicts.push(format!(
+                    "source file name collides with the reserved temp file pattern: {}",
+                    rel.display()
+                ));
+            }
 
-        seen += 1;
-        if seen.is_multiple_of(256) {
-            progress(manifest.files.len());
-        }
-        if file_type.is_dir() {
-            continue;
-        } else if file_type.is_file() {
-            manifest.total_bytes += meta.len();
-            manifest.files.push(Entry {
-                rel,
-                size: meta.len(),
-                mtime: meta.modified().ok(),
-            });
-        } else {
-            manifest.skipped_special += 1;
-            if manifest.first_special.is_none() {
-                manifest.first_special = Some(rel);
+            seen += 1;
+            if seen.is_multiple_of(256) {
+                progress(manifest.files.len());
+            }
+            if file_type.is_dir() {
+                pending.push(path);
+            } else if file_type.is_file() {
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        manifest
+                            .errors
+                            .push(format!("cannot read metadata for {}: {err}", rel.display()));
+                        continue;
+                    }
+                };
+                manifest.total_bytes += meta.len();
+                manifest.files.push(Entry {
+                    rel,
+                    size: meta.len(),
+                    mtime: meta.modified().ok(),
+                });
+            } else {
+                manifest.skipped_special += 1;
+                if manifest.first_special.is_none() {
+                    manifest.first_special = Some(rel);
+                }
             }
         }
     }

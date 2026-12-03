@@ -37,7 +37,7 @@ pub enum ColorChoice {
     Never,
 }
 
-/// Camera card verification and copy tool: embedded oc-rsync engine plus XXH64 verification.
+/// Camera card verification and copy tool: external oc-rsync/rsync engine plus XXH64 verification.
 ///
 /// 结构体上派生了 `Parser`，由此获得 `Cli::parse()`（失败时打印帮助并退出）
 /// 和 `Cli::try_parse_from(...)`（返回 `Result`，给测试用）。
@@ -49,7 +49,7 @@ pub enum ColorChoice {
 #[command(
     name = "rcca",
     version,
-    about = "Camera card verification and copy tool: embedded oc-rsync engine plus XXH64 verification",
+    about = "Camera card verification and copy tool: external oc-rsync/rsync engine plus XXH64 verification",
     long_about = None,
     after_help = "Exit codes: 0 success; 1 copy or verify failure; 2 usage error; 3 preflight failure; 130 interrupted."
 )]

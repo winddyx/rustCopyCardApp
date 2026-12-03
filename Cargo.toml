@@ -1,9 +1,9 @@
 [package]
 name = "rustcopycardapp"
-version = "2.11.0"
+version = "4.0.0"
 edition = "2021"
-description = "Camera card verification and copy tool: embedded oc-rsync engine with XXH64 verification"
-license = "GPL-3.0-or-later"
+description = "Camera card verification and copy tool: external oc-rsync/rsync copy plus XXH64 verification"
+license = "MIT"
 repository = "https://github.com/winddyx/rustCopyCardApp"
 readme = "README.md"
 
@@ -16,8 +16,6 @@ name = "rcca"
 path = "src/main.rs"
 
 [dependencies]
-oc_rsync_engine = { package = "engine", path = "vendor/oc-rsync/crates/engine", default-features = false, features = ["lazy-metadata"] }
-oc_rsync_filters = { package = "filters", path = "vendor/oc-rsync/crates/filters" }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 libc = "0.2"

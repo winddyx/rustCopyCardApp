@@ -27,14 +27,14 @@ pub struct Summary {
     pub bytes_total: u64,
     // 整个运行（含扫描、复制、校验）的耗时。
     pub elapsed: Duration,
-    /// sy 上报的计数，包含目录条目。
+    /// 拷贝引擎上报的计数，包含目录条目。
     pub created: u64,
-    // 被更新与删除的条目数，同样来自 sy。
+    // 被更新与删除的条目数，同样来自拷贝引擎。
     pub updated: u64,
     // `skipped` 是复制阶段跳过与 preflight 跳过之和，因此在 main 里累加。
     pub skipped: usize,
     pub deleted: usize,
-    /// sy 实际复制的普通文件数与搬运的字节数。
+    /// 实际复制的普通文件数与搬运的字节数。
     pub transferred_files: usize,
     pub bytes_transferred: u64,
     /// 通过校验的文件数，以及所有被检查文件的字节数。
@@ -102,7 +102,7 @@ pub fn render(summary: &Summary) -> Vec<String> {
     lines.push(row(
         "Copy",
         &format!(
-            // 这一行的数字来自 sy 的计数器，四个短语各自带单位词。
+            // 这一行的数字来自拷贝引擎的计数器，四个短语各自带单位词。
             "{} created{SEP}{} updated{SEP}{} skipped{SEP}{} deleted",
             summary.created, summary.updated, summary.skipped, summary.deleted
         ),
@@ -186,7 +186,7 @@ fn file_count(files: usize) -> String {
     }
 }
 
-/// 失败信息里可能带换行（sy 会折行输出），直接打印会破坏列表结构，
+/// 失败信息里可能带换行（引擎会折行输出），直接打印会破坏列表结构，
 /// 因此把多行压成一行：逐行去空白、丢掉空行，再用分号连接。
 fn one_line(message: &str) -> String {
     // `lines()` 按行切分且不含换行符；`str::trim` 作为函数指针传入 `map`。
@@ -359,7 +359,7 @@ mod tests {
     fn wrapped_failure_text_stays_on_one_line() {
         let mut summary = base();
         summary.failure_count = 1;
-        // 字符串里含转义换行 `\n`，模拟 sy 折行的错误信息。
+        // 字符串里含转义换行 `\n`，模拟引擎折行的错误信息。
         summary.failures = vec!["copying a.bin: permission denied\nCause: 13\nretry later".into()];
         let lines = render(&summary);
         // `.into()` 把 `&str` 转成 `String`；多行内容应当用分号连成一行。

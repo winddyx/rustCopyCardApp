@@ -1,4 +1,5 @@
-//! rcca 的入口：前置检查与遍历，经内嵌 `oc-rsync` 引擎复制，再做 rcca 核心的双向 XXH64 校验，
+//! rcca 的入口：前置检查与遍历，经外部拷贝引擎（同目录 oc-rsync 或系统 rsync）复制，
+//! 再做 rcca 核心的双向 XXH64 校验，
 //! 最后把结果映射成退出码。
 
 // 标准库：集合、文件操作、路径借用与拥有、原子内存序、共享所有权、计时器。
@@ -191,7 +192,7 @@ fn run(cli: Cli) -> Result<i32> {
         )));
     }
 
-    // oc-rsync 会复制符号链接但 rcca 无法对其计算哈希，因此要明确提示，不能从计数里悄悄消失。
+    // 拷贝引擎会复制符号链接但 rcca 无法对其计算哈希，因此要明确提示，不能从计数里悄悄消失。
     if !cli.quiet && manifest.skipped_symlinks > 0 {
         let (noun, verb) = if manifest.skipped_symlinks == 1 {
             ("symlink is", "was")
@@ -273,15 +274,15 @@ fn run(cli: Cli) -> Result<i32> {
         }
     }
 
-    // 这里刻意没有"清单为空就早退"的分支：清单为空也照常跑一遍 oc-rsync，因为它还要建立空目录、
+    // 这里刻意没有"清单为空就早退"的分支：清单为空也照常跑一遍拷贝引擎，因为它还要建立空目录、
     // 复制符号链接、按镜像语义删除目标里多出来的文件。
 
-    // ---------- 阶段 3：经内嵌 `oc-rsync` 拷贝引擎复制 ----------
+    // ---------- 阶段 3：经外部拷贝引擎复制 ----------
     // 总数拿到后才能计算百分比，因此在这一步才告诉进度行。
     view.set_total(manifest.total_bytes);
     view.set_phase(Phase::Copy);
 
-    // 统一以 `/` 拼接相对路径片段，保证 Windows 上子目录排除规则也能被 oc-rsync 正确匹配。
+    // 统一以 `/` 拼接相对路径片段，保证 Windows 上子目录排除规则也能被拷贝引擎正确匹配。
     let skipped_rels: Vec<String> = unreadable
         .iter()
         .map(|(rel, _)| {
@@ -355,6 +356,8 @@ fn run(cli: Cli) -> Result<i32> {
     }
 
     // ---------- 汇总 ----------
+    // 本次真正搬运的常规文件数：进度回调只对完成的常规文件递增。
+    let transferred_files = stats.copied_files.load(Ordering::Relaxed);
     // 样例列表有上限，计数没有上限：因此计数用 `failure_count`，列表只作为样例。
     let mut failures = stats.failure_examples();
     let mut failure_count = stats.failure_count();
@@ -381,14 +384,15 @@ fn run(cli: Cli) -> Result<i32> {
         bytes_total: manifest.total_bytes,
         // 到此为止的总耗时。
         elapsed: started.elapsed(),
-        // 下面四个计数来自内嵌 `oc-rsync` 引擎的汇总。
+        // 下面四个计数来自外部引擎的条目汇总。
         created: copy.files_created,
         updated: copy.files_updated,
-        // 被跳过的文件来自两处：复制阶段未重新传输的文件，以及 preflight 跳过的不可读文件。
-        skipped: copy.files_skipped as usize + stats.files_skipped.load(Ordering::Relaxed),
+        // 跳过的常规文件 = 清单总数 - 本次真正搬运的常规文件数，再加上 preflight 跳过的不可读文件。
+        skipped: manifest.files.len().saturating_sub(transferred_files)
+            + stats.files_skipped.load(Ordering::Relaxed),
         deleted: copy.files_deleted as usize,
-        // 实际搬运的文件数与字节数来自 rcca 自己的回调统计。
-        transferred_files: stats.copied_files.load(Ordering::Relaxed),
+        // 实际搬运的文件数与字节数来自 rcca 自己的回调统计与引擎条目。
+        transferred_files,
         bytes_transferred: copy.bytes_transferred,
         // 校验结果：通过数、失败数、检查过的字节数。
         verified: verify_report.matched,
@@ -579,16 +583,24 @@ fn probe_name(attempt: usize) -> String {
 
 /// 删除目标卷上遗留的临时文件，返回删除的数量。
 fn clean_stale(root: &Path) -> usize {
-    use oc_rsync_engine::walk::{WalkConfig, WalkdirWalker};
-
     let mut removed = 0usize;
-    let walker = WalkdirWalker::new(root, WalkConfig::default().follow_symlinks(false));
-    for entry in walker.flatten() {
-        if entry.is_dir() {
-            continue;
-        }
-        if let Some(name) = entry.file_name() {
-            if paths::looks_like_tmp(name) && fs::remove_file(entry.path()).is_ok() {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let name = entry.file_name();
+            if paths::looks_like_tmp(&name) && fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }
