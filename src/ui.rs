@@ -421,13 +421,13 @@ fn terminal_width() -> Option<usize> {
     terminal_size::terminal_size().map(|(w, _)| w.0 as usize)
 }
 
-/// 判断是否需要绘制：stderr 是终端、没有指定 `--quiet`，并且终端能解释转义序列。
+/// 判断是否需要绘制：stderr 是终端，并且终端能解释转义序列。
 ///
 /// `IsTerminal` 是标准库的 trait，`is_terminal()` 用来区分交互终端与重定向、
 /// 管道的情况；重定向时不绘制，日志文件里就不会留下转义序列。
-pub fn interactive(quiet: bool) -> bool {
-    // 三个条件缺一不可：重定向时不画，quiet 时不画，终端不支持 ANSI 时也不画。
-    io::stderr().is_terminal() && !quiet && ansi_supported()
+pub fn interactive() -> bool {
+    // 两个条件缺一不可：重定向时不画，终端不支持 ANSI 时也不画。
+    io::stderr().is_terminal() && ansi_supported()
 }
 
 /// Windows 控制台必须显式打开 ANSI 转义序列处理，其他平台恒为真。
@@ -484,30 +484,19 @@ fn ansi_supported() -> bool {
     true
 }
 
-/// 颜色策略：显式开关优先，其次看 NO_COLOR、TERM=dumb 和是否为终端。
-pub fn color_enabled(choice: crate::cli::ColorChoice) -> bool {
-    // 在函数内引入枚举，避免文件顶部多一个仅此处使用的名字。
-    use crate::cli::ColorChoice;
-    match choice {
-        // 显式要求着色时不看环境变量：用户的明确选择优先。
-        ColorChoice::Always => true,
-        // 显式要求不着色时同理。
-        ColorChoice::Never => false,
-        // `Always` 和 `Never` 已经返回，因此这里不再需要单独的 `if` 保护。
-        ColorChoice::Auto => {
-            // `var_os` 不要求值必须是 UTF-8，只要变量存在就算设置了 NO_COLOR。
-            if std::env::var_os("NO_COLOR").is_some() {
-                return false;
-            }
-            // `as_deref()` 把 `Result<String, _>` 变成 `Result<&str, _>`，
-            // 这样 `matches!` 就能和字符串字面量比较，不必分配新的 `String`。
-            if matches!(std::env::var("TERM").as_deref(), Ok("dumb")) {
-                return false;
-            }
-            // 自动模式下最后看 stderr 是不是终端。
-            io::stderr().is_terminal()
-        }
+/// 颜色策略：看 NO_COLOR、TERM=dumb 和 stderr 是否为终端。
+pub fn color_enabled() -> bool {
+    // `var_os` 不要求值必须是 UTF-8，只要变量存在就算设置了 NO_COLOR。
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
     }
+    // `as_deref()` 把 `Result<String, _>` 变成 `Result<&str, _>`，
+    // 这样 `matches!` 就能和字符串字面量比较，不必分配新的 `String`。
+    if matches!(std::env::var("TERM").as_deref(), Ok("dumb")) {
+        return false;
+    }
+    // 最后看 stderr 是不是终端：重定向时不着色。
+    io::stderr().is_terminal()
 }
 
 // 测试模块只在 `cargo test` 时编译。

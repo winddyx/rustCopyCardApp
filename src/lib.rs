@@ -1,8 +1,8 @@
 //! rustCopyCardApp 的核心库，crate 名为 `rcca`。
 //!
 //! 分工：以双向 XXH64 校验为核心，前置检查（preflight）、目录遍历与清单、单行进度、
-//! 结果汇总和退出码映射均由本 crate 负责；实际文件搬运交给外部引擎：优先使用与
-//! `rcca` 同目录的 `oc-rsync`，没有则使用 `PATH` 里的系统 `rsync`。
+//! 结果汇总和退出码映射均由本 crate 负责；文件搬运同样在进程内完成，复用 vendor 下
+//! `oc-rsync`（GPL-3.0-or-later）的本地拷贝模块，不启动任何外部引擎进程。
 //!
 //! 二进制入口在 `src/main.rs`，产物名同为 `rcca`。`Cargo.toml` 用 `[lib]` 与 `[[bin]]`
 //! 两段分别声明库和可执行文件，两者同名不冲突，因为它们参与链接的方式不同。
@@ -22,7 +22,7 @@
 pub mod cli;
 /// 输出设备准备：Windows 控制台的 UTF-8 代码页切换与恢复。
 pub mod console;
-/// 复制阶段：定位并驱动外部 `oc-rsync` / `rsync` 完成目录同步。
+/// 复制阶段：内置 `oc-rsync` 本地拷贝模块完成目录镜像。
 pub mod engine;
 /// 错误类型与退出码映射。
 pub mod error;

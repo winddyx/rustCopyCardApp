@@ -39,7 +39,7 @@ pub struct Manifest {
     pub files: Vec<Entry>,
     // 文件大小之和，用于进度分母与剩余空间检查。
     pub total_bytes: u64,
-    // 被跳过的符号链接数：拷贝引擎会复制它们，但 rcca 无法校验。
+    // 被跳过的符号链接数：拷贝模块会复制它们，但 rcca 无法校验。
     pub skipped_symlinks: usize,
     // 特殊文件数（管道、套接字、设备节点）：preflight 直接拒绝，这里只用于给出原因。
     pub skipped_special: usize,
@@ -143,7 +143,7 @@ pub fn scan_with_progress(
                     continue;
                 }
             };
-            // 符号链接会被拷贝引擎复制，但 rcca 无法对它计算哈希，因此计入跳过而不是静默丢弃。
+            // 符号链接会被拷贝模块复制，但 rcca 无法对它计算哈希，因此计入跳过而不是静默丢弃。
             if file_type.is_symlink() {
                 manifest.skipped_symlinks += 1;
                 continue;

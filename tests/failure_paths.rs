@@ -1,4 +1,4 @@
-//! Failure paths: preflight failures, copy conflicts, interrupts, per-file errors.
+//! Failure paths: preflight failures, copy conflicts, skipped unreadable files, interrupts.
 
 use std::fs;
 use std::path::Path;
@@ -78,7 +78,7 @@ fn missing_source_is_preflight_error() {
 
 #[cfg(unix)]
 #[test]
-fn unreadable_source_fails_preflight() {
+fn unreadable_source_is_skipped_not_fatal() {
     use std::os::unix::fs::PermissionsExt;
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
@@ -87,9 +87,10 @@ fn unreadable_source_fails_preflight() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
 
     let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
-    // Reading still succeeds as root; the run then completes normally.
+    // root 下读取仍会成功，此时整次运行正常结束；普通用户下不可读文件被跳过，
+    // 运行以退出码 1 结束（v5 起不再因个别不可读文件而整体前置失败）。
     if output.status.code() != Some(0) {
-        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.status.code(), Some(1));
     }
 
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
@@ -97,7 +98,7 @@ fn unreadable_source_fails_preflight() {
 
 #[cfg(unix)]
 #[test]
-fn skip_unreadable_copies_the_rest() {
+fn unreadable_files_are_skipped_and_the_rest_copied() {
     use std::os::unix::fs::PermissionsExt;
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
@@ -106,19 +107,14 @@ fn skip_unreadable_copies_the_rest() {
     let path = src.path().join("secret.bin");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
 
-    let output = rcca()
-        .arg(src.path())
-        .arg(dst.path())
-        .arg("--skip-unreadable")
-        .output()
-        .unwrap();
+    let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
 
     if output.status.code() != Some(0) {
         assert_eq!(
             output.status.code(),
             Some(1),
-            "with --skip-unreadable only individual files may fail"
+            "only individual files may fail"
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
         // 一个文件只算一个问题：不可读文件由 preflight 的记录统一计数。
@@ -135,7 +131,7 @@ fn skip_unreadable_copies_the_rest() {
 #[cfg(unix)]
 #[test]
 fn a_symlinked_target_is_replaced_not_followed() {
-    // 目标位置是一个指向别处的符号链接：引擎必须换掉链接本身，不能顺着它写进被指向的文件。
+    // 目标位置是一个指向别处的符号链接：拷贝模块必须换掉链接本身，不能顺着它写进被指向的文件。
     // （verify 模块对符号链接目标的拒绝由单元测试 `verify::tests::a_symlinked_target_is_not_verified` 覆盖。）
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
@@ -169,10 +165,10 @@ fn a_symlinked_target_is_replaced_not_followed() {
 
 #[cfg(unix)]
 #[test]
-fn skip_unreadable_reports_a_nested_file_once() {
+fn a_nested_unreadable_file_is_reported_once() {
     use std::os::unix::fs::PermissionsExt;
 
-    // 多段相对路径：去重靠 `target_root.join(rel)`，嵌套路径也必须与引擎的目标路径对上。
+    // 多段相对路径：去重靠 `target_root.join(rel)`，嵌套路径也必须与拷贝模块的目标路径对上。
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
     write_file(src.path(), "100MEDIA/ok.bin", b"good");
@@ -180,12 +176,7 @@ fn skip_unreadable_reports_a_nested_file_once() {
     let path = src.path().join("100MEDIA/secret.bin");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
 
-    let output = rcca()
-        .arg(src.path())
-        .arg(dst.path())
-        .arg("--skip-unreadable")
-        .output()
-        .unwrap();
+    let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
 
     if output.status.code() != Some(0) {
@@ -203,10 +194,10 @@ fn skip_unreadable_reports_a_nested_file_once() {
 
 #[cfg(unix)]
 #[test]
-fn fail_fast_aborts_on_the_first_error() {
+fn a_copy_error_prints_no_summary() {
     use std::os::unix::fs::PermissionsExt;
 
-    // 引擎报错时整体中止；这里只检查失败信息与“不打印汇总”的约定。
+    // 拷贝出错时整体中止；这里只检查失败信息与“不打印汇总”的约定。
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
     for name in ["a.bin", "b.bin", "c.bin"] {
@@ -216,12 +207,7 @@ fn fail_fast_aborts_on_the_first_error() {
     fs::create_dir_all(&locked).unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
 
-    let output = rcca()
-        .arg(src.path())
-        .arg(dst.path())
-        .arg("--fail-fast")
-        .output()
-        .unwrap();
+    let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
     // root 下写只读目录仍会成功，此时没有错误，断言跳过。
@@ -276,7 +262,7 @@ fn a_fifo_in_the_source_fails_preflight() {
     write_file(src.path(), "real.bin", b"data");
     let fifo = src.path().join("pipe.fifo");
     let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    // 管道节点交给拷贝引擎会被当作普通文件读取并永久阻塞，因此必须在 preflight 拒绝。
+    // 管道节点交给拷贝模块会被当作普通文件读取并永久阻塞，因此必须在 preflight 拒绝。
     let created = unsafe { libc::mkfifo(path.as_ptr(), 0o644) };
     assert_eq!(created, 0, "could not create the fifo");
 
@@ -336,89 +322,6 @@ fn nested_source_inside_target_is_usage_error() {
     write_file(&src, "a.bin", b"x");
 
     rcca().arg(&src).arg(parent.path()).assert().code(2);
-}
-
-#[cfg(unix)]
-#[test]
-fn interrupting_rcca_stops_the_copy_engine() {
-    use std::os::unix::fs::PermissionsExt;
-
-    // 集成测试必须能控制“同目录的 oc-rsync”：把 rcca 复制到临时目录，
-    // 并在旁边放一个只会写心跳、等待 SIGINT 的脚本，避免依赖本机安装的引擎。
-    let bin = TempDir::new().unwrap();
-    let program = bin.path().join("rcca");
-    fs::copy(assert_cmd::cargo::cargo_bin("rcca"), &program).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    let engine = bin.path().join("oc-rsync");
-    fs::write(
-        &engine,
-        r#"#!/bin/sh
-if [ "$1" = "--version" ]; then exit 0; fi
-eval target=\${$#}
-echo $$ > "$target/engine.pid"
-: > "$target/engine-alive"
-trap 'rm -f "$target/engine-alive"; exit 130' INT TERM
-: > "$target/engine-ready"
-while :; do
-  sleep 0.2
-  echo tick >> "$target/engine-heartbeat"
-done
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let src = TempDir::new().unwrap();
-    write_file(src.path(), "a.bin", b"payload");
-    let dst = TempDir::new().unwrap();
-
-    // 只把 SIGINT 发给 rcca 本身（`kill`、服务管理、IDE 的停止按钮都是这种投递方式），
-    // 而不是终端里的整个前台进程组。
-    let mut child = StdCommand::new(&program)
-        .arg(src.path())
-        .arg(dst.path())
-        .arg("--quiet")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-
-    let pid_file = dst.path().join("engine.pid");
-    let ready_file = dst.path().join("engine-ready");
-    let mut engine_pid = None;
-    for _ in 0..100 {
-        // 等引擎装好信号处理器再发信号，否则脚本会在 trap 生效前被默认动作杀掉。
-        if ready_file.exists() {
-            if let Ok(text) = fs::read_to_string(&pid_file) {
-                if let Ok(pid) = text.trim().parse::<i32>() {
-                    engine_pid = Some(pid);
-                    break;
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let engine_pid = engine_pid.expect("the fake engine must start");
-
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGINT);
-    }
-    let status = child.wait().unwrap();
-    assert_eq!(
-        status.code(),
-        Some(130),
-        "an interrupted copy exits with 130: {status:?}"
-    );
-
-    // 引擎必须已经收到转发的信号、删除存活标记，并被 rcca 回收；
-    // 否则中断后它仍会继续写目标。
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        !dst.path().join("engine-alive").exists(),
-        "the copy engine must not be left running after rcca exits"
-    );
-    let still_exists = unsafe { libc::kill(engine_pid, 0) } == 0;
-    assert!(!still_exists, "the copy engine must be reaped");
 }
 
 #[cfg(unix)]

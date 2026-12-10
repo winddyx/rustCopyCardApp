@@ -4,9 +4,9 @@
 // 计数器只做加法，用原子变量最快；失败样例列表需要整体读写，
 // 用 `Mutex` 保护更简单。
 
-// 四个原子类型分别承载 64 位计数、机器字大小的计数、一个布尔标志和一个进程号；
+// 三个原子类型分别承载 64 位计数、机器字大小的计数和一个布尔标志；
 // `Ordering` 是内存序枚举，决定原子操作对其它线程的可见性强度。
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 // `Mutex` 提供互斥访问：同一时刻只有一个线程能拿到数据。
 use std::sync::Mutex;
 
@@ -14,10 +14,6 @@ use std::sync::Mutex;
 pub const MAX_FAILURE_EXAMPLES: usize = 32;
 /// 保留的失败详情字节数上限。
 pub const MAX_FAILURE_DETAIL_BYTES: usize = 64 * 1024;
-/// --verbose 时尽量保留全部失败，实际上等于不设限。
-pub const VERBOSE_FAILURE_EXAMPLES: usize = 4096;
-// 单独列出字节预算常量，便于和上面的条数上限一起调整。
-pub const VERBOSE_FAILURE_DETAIL_BYTES: usize = 4 * 1024 * 1024;
 
 /// 失败记录：计数不设上限，样例与详情字节数有上限。
 ///
@@ -72,9 +68,6 @@ pub struct Stats {
     pub files_skipped: AtomicUsize,
     /// Ctrl-C 置位的取消标志。
     pub cancel: AtomicBool,
-    // 当前正在运行的外部拷贝引擎进程号；0 表示引擎没有在运行。
-    // 信号处理线程据此把 SIGINT 转发给引擎，避免 rcca 退出后引擎继续写目标。
-    engine_pid: AtomicU32,
     // 失败总条数。放在原子变量里而不是锁里：锁中毒时计数也不能丢，
     // 否则"有失败"的判定会退化成 fail-open（退出码 0）。
     failure_total: AtomicUsize,
@@ -106,13 +99,7 @@ impl Stats {
         Self::with_failure_limits(MAX_FAILURE_EXAMPLES, MAX_FAILURE_DETAIL_BYTES)
     }
 
-    /// 与 `new` 相同，但保留完整的失败列表而不是前 32 条。
-    pub fn verbose() -> Self {
-        // 换一组宽松的上限即可，其余初始化逻辑完全复用。
-        Self::with_failure_limits(VERBOSE_FAILURE_EXAMPLES, VERBOSE_FAILURE_DETAIL_BYTES)
-    }
-
-    /// 构造并指定失败列表上限；上面的两个构造器都转调到它。
+    /// 构造并指定失败列表上限；上面的构造器转调到它。
     pub fn with_failure_limits(examples: usize, detail_bytes: usize) -> Self {
         // 结构体字面量一次性初始化所有字段；原子类型必须显式给出初值。
         Self {
@@ -122,7 +109,6 @@ impl Stats {
             verified_files: AtomicUsize::new(0),
             files_skipped: AtomicUsize::new(0),
             cancel: AtomicBool::new(false),
-            engine_pid: AtomicU32::new(0),
             failure_total: AtomicUsize::new(0),
             // `FailureLog` 派生了 `Default`，这里用它构造零值。
             failures: Mutex::new(FailureLog::default()),
@@ -162,62 +148,6 @@ impl Stats {
         // `Relaxed` 足够：这里只关心"最终能看到置位"，不关心与其他变量的先后。
         self.cancel.load(Ordering::Relaxed)
     }
-
-    /// 登记当前拷贝引擎的进程号；引擎退出后必须调用 `detach_engine` 清除。
-    pub fn attach_engine(&self, pid: u32) {
-        self.engine_pid.store(pid, Ordering::SeqCst);
-    }
-
-    /// 引擎已经结束（或被回收），清除进程号，避免把信号转发给复用的进程号。
-    pub fn detach_engine(&self) {
-        self.engine_pid.store(0, Ordering::SeqCst);
-    }
-
-    /// 请求停止：置位取消标志，并把 SIGINT 转发给正在运行的拷贝引擎。
-    ///
-    /// 终端里的 Ctrl-C 本来就会发给整个前台进程组，引擎会跟着收到；但 `kill`、
-    /// 服务管理和 IDE 通常只发给 rcca 本身，所以必须由 rcca 主动转发一次。
-    /// 校验阶段没有子进程，这一步为空操作。
-    pub fn request_stop(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
-        self.interrupt_engine();
-    }
-
-    /// 第二次信号时的强制停止：直接结束引擎，避免 rcca 退出后留下孤儿进程。
-    pub fn force_stop(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
-        self.kill_engine();
-    }
-
-    /// Unix 上向引擎发送 SIGINT；引擎不响应时用户再按一次 Ctrl-C 会强制退出。
-    #[cfg(unix)]
-    fn interrupt_engine(&self) {
-        self.signal_engine(libc::SIGINT);
-    }
-
-    /// Unix 上向引擎发送 SIGKILL，用于第二次 Ctrl-C 的立即退出路径。
-    #[cfg(unix)]
-    fn kill_engine(&self) {
-        self.signal_engine(libc::SIGKILL);
-    }
-
-    #[cfg(unix)]
-    fn signal_engine(&self, signal: libc::c_int) {
-        let pid = self.engine_pid.load(Ordering::SeqCst);
-        if pid != 0 {
-            // 进程可能恰好已经退出，`kill` 失败不影响取消流程，因此忽略返回值。
-            unsafe {
-                libc::kill(pid as i32, signal);
-            }
-        }
-    }
-
-    /// 其他平台没有等价的定向信号手段：控制台里的 Ctrl-C 仍会送达引擎所在的进程组。
-    #[cfg(not(unix))]
-    fn interrupt_engine(&self) {}
-
-    #[cfg(not(unix))]
-    fn kill_engine(&self) {}
 }
 
 /// 二进制单位前缀。
@@ -288,13 +218,12 @@ mod tests {
     }
 
     #[test]
-    fn verbose_stats_keep_a_long_failure_list() {
-        // 只有构造方式不同，统计逻辑一致。
-        let stats = Stats::verbose();
+    fn custom_limits_keep_a_long_failure_list() {
+        // 上限放大后，统计逻辑一致，样例不再被截断。
+        let stats = Stats::with_failure_limits(4096, 4 * 1024 * 1024);
         for i in 0..100 {
             stats.note_failure(format!("failure {i}"));
         }
-        // --verbose 下的上限远大于 100，因此样例不会丢。
         assert_eq!(stats.failure_count(), 100);
         assert_eq!(stats.failure_examples().len(), 100);
     }

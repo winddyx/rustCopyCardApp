@@ -27,9 +27,9 @@ pub struct Summary {
     pub bytes_total: u64,
     // 整个运行（含扫描、复制、校验）的耗时。
     pub elapsed: Duration,
-    /// 拷贝引擎上报的计数，包含目录条目。
+    /// 拷贝模块上报的计数，包含目录条目。
     pub created: u64,
-    // 被更新与删除的条目数，同样来自拷贝引擎。
+    // 被更新与删除的条目数，同样来自拷贝模块。
     pub updated: u64,
     // `skipped` 是复制阶段跳过与 preflight 跳过之和，因此在 main 里累加。
     pub skipped: usize,
@@ -46,13 +46,11 @@ pub struct Summary {
     pub failure_count: usize,
     // 失败样例文本，最多几十条，打印时可能再截断。
     pub failures: Vec<String>,
-    // `--verbose` 时打印全部样例而不是前若干条。
-    pub verbose: bool,
     // 是否被 Ctrl-C 中断；中断时结果行要给出明确提示。
     pub interrupted: bool,
 }
 
-/// 普通模式下最多打印的失败条数。
+/// 最多打印的失败条数。
 const MAX_PRINTED_FAILURES: usize = 20;
 /// 计数块的标签列宽度：`Transfer` 是最长的标签。
 const LABEL_W: usize = 11;
@@ -102,7 +100,7 @@ pub fn render(summary: &Summary) -> Vec<String> {
     lines.push(row(
         "Copy",
         &format!(
-            // 这一行的数字来自拷贝引擎的计数器，四个短语各自带单位词。
+            // 这一行的数字来自内置拷贝模块的汇总，四个短语各自带单位词。
             "{} created{SEP}{} updated{SEP}{} skipped{SEP}{} deleted",
             summary.created, summary.updated, summary.skipped, summary.deleted
         ),
@@ -138,28 +136,18 @@ pub fn render(summary: &Summary) -> Vec<String> {
 
     // 只有存在失败样例时才追加详情列表。
     if !summary.failures.is_empty() {
-        // `--verbose` 打印全部样例，否则只打印前若干条。
-        let limit = if summary.verbose {
-            summary.failures.len()
-        } else {
-            // `min` 取两者较小值：样例本就不足 20 条时不会多打印。
-            MAX_PRINTED_FAILURES.min(summary.failures.len())
-        };
         lines.push(String::new());
-        // `take(limit)` 截取前 limit 项；`iter()` 保持借用，不会移动列表内容。
-        for failure in summary.failures.iter().take(limit) {
+        // `take` 只打印前若干条；`iter()` 保持借用，不会移动列表内容。
+        for failure in summary.failures.iter().take(MAX_PRINTED_FAILURES) {
             // 每条缩进四格，`one_line` 保证多行文本不会破坏版式。
             lines.push(format!("    - {}", one_line(failure)));
         }
         // 计数是权威值：样例本身有上限，若不补这一行，长列表看起来就像已经完整。
-        if limit < summary.failure_count {
-            // 两种收尾措辞：普通模式提示去看 `--verbose`，verbose 模式说明确实没保存。
-            let tail = if summary.verbose {
-                "more, not kept"
-            } else {
-                "more, see --verbose"
-            };
-            lines.push(format!("    ... {} {tail}", summary.failure_count - limit));
+        if MAX_PRINTED_FAILURES < summary.failure_count {
+            lines.push(format!(
+                "    ... {} more",
+                summary.failure_count - MAX_PRINTED_FAILURES
+            ));
         }
     }
 
@@ -186,7 +174,7 @@ fn file_count(files: usize) -> String {
     }
 }
 
-/// 失败信息里可能带换行（引擎会折行输出），直接打印会破坏列表结构，
+/// 失败信息里可能带换行，直接打印会破坏列表结构，
 /// 因此把多行压成一行：逐行去空白、丢掉空行，再用分号连接。
 fn one_line(message: &str) -> String {
     // `lines()` 按行切分且不含换行符；`str::trim` 作为函数指针传入 `map`。
@@ -250,7 +238,6 @@ mod tests {
             checked_bytes: 2048,
             failure_count: 0,
             failures: Vec::new(),
-            verbose: false,
             interrupted: false,
         }
     }
@@ -326,18 +313,14 @@ mod tests {
     }
 
     #[test]
-    fn failures_are_limited_unless_verbose() {
+    fn failures_are_capped_at_the_print_limit() {
         let mut summary = base();
         // 造 30 条失败样例，源码里用区间迭代再 `format!` 生成。
         summary.failures = (0..30).map(|i| format!("f{i}")).collect();
         summary.failure_count = 30;
         let lines = render(&summary);
-        // 普通模式只打印前 20 条；这里数的是形如 "- f..." 的行数。
+        // 只打印前 20 条；这里数的是形如 "- f..." 的行数。
         assert_eq!(lines.iter().filter(|l| l.contains("- f")).count(), 20);
-        // 打开 verbose 后全部打印。
-        summary.verbose = true;
-        let lines = render(&summary);
-        assert_eq!(lines.iter().filter(|l| l.contains("- f")).count(), 30);
     }
 
     #[test]
@@ -348,18 +331,14 @@ mod tests {
         summary.failure_count = 100;
         let lines = render(&summary);
         // `lines.last()` 返回 `Option<&String>`，`unwrap` 后与字面量比较。
-        assert_eq!(
-            lines.last().unwrap(),
-            "    ... 80 more, see --verbose",
-            "{lines:?}"
-        );
+        assert_eq!(lines.last().unwrap(), "    ... 80 more", "{lines:?}");
     }
 
     #[test]
     fn wrapped_failure_text_stays_on_one_line() {
         let mut summary = base();
         summary.failure_count = 1;
-        // 字符串里含转义换行 `\n`，模拟引擎折行的错误信息。
+        // 字符串里含转义换行 `\n`，模拟折行的错误信息。
         summary.failures = vec!["copying a.bin: permission denied\nCause: 13\nretry later".into()];
         let lines = render(&summary);
         // `.into()` 把 `&str` 转成 `String`；多行内容应当用分号连成一行。

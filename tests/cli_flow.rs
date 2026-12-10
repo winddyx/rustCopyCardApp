@@ -1,4 +1,4 @@
-//! End-to-end flows: plain copy, overwrite, mirror delete, layout, output modes.
+//! End-to-end flows: plain copy, overwrite, mirror delete, quick-check skip, output split.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,13 +50,7 @@ fn build_source() -> TempDir {
 fn progress_goes_to_stderr_and_summary_to_stdout() {
     let src = build_source();
     let dst = TempDir::new().unwrap();
-    let output = rcca()
-        .arg(src.path())
-        .arg(dst.path())
-        .arg("--color")
-        .arg("always")
-        .output()
-        .unwrap();
+    let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
     assert!(output.status.success());
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -129,8 +123,8 @@ fn copies_tree_and_verifies() {
 
 #[test]
 fn transfer_counts_files_not_directories() {
-    // The engine counts directory entries in its "created" figure, rcca counts
-    // transferred files only, so the two rows differ by the two directories here.
+    // 拷贝模块把目录条目计入 "created"，rcca 只统计实际搬运的文件，
+    // 两行因此差着这里的两个目录。
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
     write_file(src.path(), "a/b/one.bin", b"1");
@@ -141,7 +135,7 @@ fn transfer_counts_files_not_directories() {
     assert!(output.status.success(), "output: {stdout}");
     assert!(
         stdout.contains("  Copy       4 created"),
-        "two directories and two files, as the engine counts them: {stdout}"
+        "two directories and two files, as the copy module counts them: {stdout}"
     );
     assert!(
         stdout.contains("  Transfer   2 files · 3 B"),
@@ -210,58 +204,12 @@ fn mirror_deletes_target_extras() {
 }
 
 #[test]
-fn keep_source_name_changes_layout() {
-    let src = build_source();
-    let dst = TempDir::new().unwrap();
-    rcca()
-        .arg(src.path())
-        .arg(dst.path())
-        .arg("--keep-source-name")
-        .assert()
-        .success();
-    let name = src.path().file_name().unwrap();
-    assert!(dst
-        .path()
-        .join(name)
-        .join("100MEDIA/camera_A001.MOV")
-        .is_file());
-}
-
-#[test]
-fn quiet_mode_prints_only_summary() {
-    let src = build_source();
-    let dst = TempDir::new().unwrap();
-    let output = rcca()
-        .arg(src.path())
-        .arg(dst.path())
-        .arg("--quiet")
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("4/4 passed"), "output: {stdout}");
-    assert!(
-        !stdout.contains("\u{1b}["),
-        "quiet mode must not emit ANSI codes"
-    );
-    assert!(
-        !stdout.contains("rcca:"),
-        "quiet mode must not print notices"
-    );
-}
-
-#[test]
 fn rerun_skips_unchanged_files() {
     let src = build_source();
     let dst = TempDir::new().unwrap();
     rcca().arg(src.path()).arg(dst.path()).assert().success();
 
-    let output = rcca()
-        .arg(src.path())
-        .arg(dst.path())
-        .arg("--quiet")
-        .output()
-        .unwrap();
+    let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -318,7 +266,7 @@ fn symlinks_are_copied_but_not_verified() {
             .unwrap()
             .file_type()
             .is_symlink(),
-        "the engine copies symlinks as links by default"
+        "the copy module copies symlinks as links by default"
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -335,7 +283,7 @@ fn symlinks_are_copied_but_not_verified() {
 #[cfg(unix)]
 #[test]
 fn a_symlink_only_source_is_copied_and_never_verified() {
-    // 源里没有常规文件：清单为空，但拷贝引擎仍要复制符号链接。
+    // 源里没有常规文件：清单为空，但拷贝模块仍要复制符号链接。
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
     write_file(src.path(), "real.bin", b"data");
@@ -358,7 +306,7 @@ fn a_symlink_only_source_is_copied_and_never_verified() {
         stdout.contains("  Verify     0 files"),
         "nothing can be verified without regular files: {stdout}"
     );
-    // 提示语必须与实际行为一致：这一条只有在拷贝引擎真的执行过之后才成立。
+    // 提示语必须与实际行为一致：这一条只有在拷贝模块真的执行过之后才成立。
     assert!(
         stderr.contains("1 symlink is copied but not verified"),
         "the note follows the copy: {stderr}"
@@ -419,17 +367,12 @@ fn clean_stale_removes_leftovers() {
     write_file(dst.path(), ".rsync-partial-a.bin", b"partial");
     write_file(dst.path(), ".~tmp~a.bin.1.0", b"tmp");
     write_file(dst.path(), "sub/.rsync-partial-b.bin", b"nested");
-    // `--delay-updates` 中断后留下的是 `.~tmp~` 目录，里面的文件名是正常的，
-    // 必须整目录清理；按文件名筛会漏掉这些残留。
+    // `delay_updates` 中断后留下的是 `.~tmp~` 目录，里面的文件名是正常的，
+    // 必须整目录清理；按文件名筛会漏掉这些残留。v5 起清理在每次运行开头自动执行。
     write_file(dst.path(), ".~tmp~/a.bin", b"partial");
     write_file(dst.path(), ".~tmp~/nested/deep.bin", b"partial");
 
-    let output = rcca()
-        .arg(src.path())
-        .arg(dst.path())
-        .arg("--clean-stale")
-        .output()
-        .unwrap();
+    let output = rcca().arg(src.path()).arg(dst.path()).output().unwrap();
     assert!(output.status.success());
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -465,7 +408,7 @@ fn tamper_with_the_same_size_and_mtime(target: &Path, replacement: &[u8]) {
 }
 
 #[test]
-fn a_tampered_target_is_reported_and_removed() {
+fn a_tampered_target_is_reported_and_renamed_as_error() {
     let src = TempDir::new().unwrap();
     let dst = TempDir::new().unwrap();
     write_file(src.path(), "a.bin", b"AAAAAAAA");
@@ -479,7 +422,7 @@ fn a_tampered_target_is_reported_and_removed() {
     assert_eq!(output.status.code(), Some(1), "output: {stdout}");
     assert!(
         stdout.contains("0 created"),
-        "sy skips an unchanged size and mtime: {stdout}"
+        "the quick check skips an unchanged size and mtime: {stdout}"
     );
     assert!(
         stdout.contains("hash mismatch"),
@@ -489,34 +432,14 @@ fn a_tampered_target_is_reported_and_removed() {
         stdout.contains("0/1 passed"),
         "the tampered file did not pass: {stdout}"
     );
-    // 默认删除不一致的目标文件，这样留在磁盘上的最终文件名一定意味着"已验证"。
-    assert!(!target.exists(), "a mismatching target file is removed");
-}
-
-#[test]
-fn keep_bad_quarantines_the_tampered_target() {
-    let src = TempDir::new().unwrap();
-    let dst = TempDir::new().unwrap();
-    write_file(src.path(), "a.bin", b"AAAAAAAA");
-    rcca().arg(src.path()).arg(dst.path()).assert().success();
-
-    let target = dst.path().join("a.bin");
-    tamper_with_the_same_size_and_mtime(&target, b"BBBBBBBB");
-
-    let output = rcca()
-        .arg(src.path())
-        .arg(dst.path())
-        .arg("--keep-bad")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    // 不一致的目标文件被改名为 `<原名>.error`：最终文件名从此只意味着"已验证"，
+    // 被拒绝的内容留在 `.error` 文件里便于排查。
     assert!(
         !target.exists(),
-        "the mismatching file must not keep its final name"
+        "a mismatching target file is renamed away"
     );
-    let quarantined = dst.path().join(".a.bin.badhash");
     assert_eq!(
-        fs::read(&quarantined).unwrap(),
+        fs::read(dst.path().join("a.bin.error")).unwrap(),
         b"BBBBBBBB",
         "the rejected content is kept for inspection"
     );

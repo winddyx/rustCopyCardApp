@@ -1,6 +1,6 @@
 //! 路径规则：相对路径类型、临时文件命名、目标布局与长度检查。
 //!
-//! 引擎层只传相对源根目录的路径（`RelPath`），任意绝对路径不会进入复制或校验逻辑。
+//! 拷贝层只传相对源根目录的路径（`RelPath`），任意绝对路径不会进入复制或校验逻辑。
 //! 这是一条设计约束：把"相对路径"做成独立类型后，签名本身就拒绝了绝对路径，
 //! 运行时也就不必在每处再判断一次。
 
@@ -14,8 +14,8 @@ use std::path::{Component, Path, PathBuf};
 pub const TMP_PREFIX: &str = ".sy-";
 // 与前缀配对使用，`looks_like_tmp` 同时检查两者，以及 oc-rsync 的 `.rsync-partial-` / `.~tmp~` 前缀。
 pub const TMP_SUFFIX: &str = ".tmp";
-/// 校验失败的文件被改名隔离时使用的后缀。
-pub const BAD_SUFFIX: &str = ".badhash";
+/// 校验失败的文件被改名时追加的后缀。
+pub const ERROR_SUFFIX: &str = ".error";
 
 /// 相对源根目录的路径，构造时完成校验。
 ///
@@ -98,20 +98,19 @@ impl RelPath {
     }
 }
 
-/// 校验失败文件的隔离路径：同目录下的 `.<name>.badhash`。
+/// 校验失败文件的改名目标：同目录下的 `<name>.error`。
 ///
-/// 之所以在文件名前加点，是为了让隔离文件变成隐藏文件，既不干扰正常文件名的匹配，
-/// 也一眼能看出它不是正常产物。
-pub fn bad_rel_path(rel: &Path) -> PathBuf {
+/// 在原名后追加 `.error` 后缀，保留原名便于对照排查；再次校验失败时同名覆盖。
+pub fn error_rel_path(rel: &Path) -> PathBuf {
     // `parent()` 对只有文件名的路径返回 `Some("")` 而不是 `None`，
     // 但为了覆盖极端情况仍用 `unwrap_or_else` 兜底（传闭包，只有需要时才构造默认值）。
     let parent = rel.parent().unwrap_or_else(|| Path::new(""));
     let name = rel.file_name().unwrap_or_default();
     // `OsString` 可以增量拼接：避免把非 UTF-8 的文件名硬转成 UTF-8 再拼回去。
-    let mut bad_name = OsString::from(".");
+    let mut bad_name = OsString::new();
     // `push` 直接追加一段 `OsStr`，不经过字符串转换。
     bad_name.push(name);
-    bad_name.push(BAD_SUFFIX);
+    bad_name.push(ERROR_SUFFIX);
     // 父目录为空串说明文件就在源根目录下，此时不能再 `join`，否则会多出一个分隔符。
     if parent.as_os_str().is_empty() {
         // 文件就在源根目录下，没有父目录可拼；`PathBuf::from(OsString)` 拥有所有权。
@@ -377,12 +376,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bad_path_is_sibling_hidden_name() {
+    fn error_path_appends_suffix() {
         // 断言不匹配时 `assert_eq!` 会打印两侧的值，因此两边类型都只需要 `Debug`。
         // `Path::new` 借用字符串字面量构造路径，不分配内存。
         assert_eq!(
-            bad_rel_path(Path::new("a/c.MOV")),
-            PathBuf::from("a/.c.MOV.badhash")
+            error_rel_path(Path::new("a/c.MOV")),
+            PathBuf::from("a/c.MOV.error")
         );
     }
 
