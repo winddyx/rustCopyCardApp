@@ -419,6 +419,10 @@ fn clean_stale_removes_leftovers() {
     write_file(dst.path(), ".rsync-partial-a.bin", b"partial");
     write_file(dst.path(), ".~tmp~a.bin.1.0", b"tmp");
     write_file(dst.path(), "sub/.rsync-partial-b.bin", b"nested");
+    // `--delay-updates` 中断后留下的是 `.~tmp~` 目录，里面的文件名是正常的，
+    // 必须整目录清理；按文件名筛会漏掉这些残留。
+    write_file(dst.path(), ".~tmp~/a.bin", b"partial");
+    write_file(dst.path(), ".~tmp~/nested/deep.bin", b"partial");
 
     let output = rcca()
         .arg(src.path())
@@ -430,13 +434,14 @@ fn clean_stale_removes_leftovers() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("rcca: removed 4 leftover temp files"),
+        stderr.contains("rcca: removed 6 leftover temp files"),
         "stderr: {stderr}"
     );
     assert!(!dst.path().join(".sy-1a2b3c4d.tmp").exists());
     assert!(!dst.path().join(".rsync-partial-a.bin").exists());
     assert!(!dst.path().join(".~tmp~a.bin.1.0").exists());
     assert!(!dst.path().join("sub/.rsync-partial-b.bin").exists());
+    assert!(!dst.path().join(".~tmp~").exists());
 }
 
 #[test]

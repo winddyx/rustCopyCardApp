@@ -3,7 +3,7 @@
 ## Identity
 
 - Package `rustcopycardapp`; library and binary are both `rcca` (`[lib]` / `[[bin]]` in
-  `Cargo.toml`). Current version is `4.0.0`.
+  `Cargo.toml`). Current version is `4.0.1`.
 - Working branch `main`; branches `v1`/`v2`/`v3` keep the earlier engines for reference
   (hand-written, embedded sy, embedded oc-rsync). The current line delegates the copy to
   an external `oc-rsync` or system `rsync` process.
@@ -92,7 +92,7 @@
   `zig` for the musl Linux targets. `scripts/zig-cc.sh` / `scripts/zig-ar.sh` wrap zig as
   the C compiler and `rust-lld` links. armv7 additionally links an empty `libatomic.a`
   (ARMv7 has native 64-bit atomics) that the recipe creates under `target/armv7-support`.
-- `make test` (`cargo test`): 67 unit tests in `src/`, 32 integration tests in `tests/`
+- `make test` (`cargo test`): 67 unit tests in `src/`, 33 integration tests in `tests/`
   (`cli_flow.rs`, `failure_paths.rs`). Integration tests use whichever engine is installed
   on the test machine.
 - `make lint`: `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
@@ -101,18 +101,23 @@
 
 - Exit codes: 0 success; 1 copy failure (including a missing/unusable engine or engine
   errors) or verification failure; 2 usage error (nesting, unknown option); 3 preflight
-  failure; 130 Ctrl-C during verification.
+  failure; 130 Ctrl-C during the copy or verification.
 - Verification hashes only when both sides are regular files (`symlink_metadata` +
   `is_file()` before any `File::open`, `describe_type` for the message). A target that is a
   symlink, directory or fifo is an `Outcome::Failed`, never `Matched`: following a link
   would hash the source through the target and report an un-copied file as verified, and
   opening a fifo blocks forever. Keep this check before the hashing.
-- Ctrl-C during the copy is not intercepted (the default signal handling ends the process
-  and reaches the engine; `.~tmp~` staging entries may remain, cleaned by
-  `--clean-stale`). Only the verification phase installs a handler: the first signal asks
-  for a graceful stop (finish the current file, print the summary, exit 130), a second one
-  exits immediately with 130 without printing the summary. Verification only checks the
-  flag between files, so the second signal is the way out of a long single-file hash.
+- One Ctrl-C handler is installed before the copy engine starts. The first signal sets the
+  cancel flag and forwards `SIGINT` to the engine through `Stats::request_stop`, so a signal
+  sent only to rcca cannot leave an engine writing to the target; the engine is reaped and
+  the run exits 130 without a summary. The verification phase reuses the same handler: the
+  first signal asks for a graceful stop (finish the current file, print the summary, exit
+  130), a second one exits immediately with 130 without printing the summary. Verification
+  only checks the flag between files, so the second signal is the way out of a long
+  single-file hash.
+- `--clean-stale` removes temp-named files and entire `.~tmp~` staging directories (whose
+  contents use normal file names). Do not go back to filtering only file names: that misses
+  the directory `--delay-updates` leaves behind after an interrupt.
 - An engine error aborts the copy without a summary. Per-file errors are therefore not
   individually accumulated by rcca; the engine's stderr is what the user sees.
 - `--delay-updates` stages new files in `.~tmp~` and renames them into place after the

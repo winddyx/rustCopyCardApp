@@ -1,6 +1,6 @@
 [package]
 name = "rustcopycardapp"
-version = "4.0.0"
+version = "4.0.1"
 edition = "2021"
 description = "Camera card verification and copy tool: external oc-rsync/rsync copy plus XXH64 verification"
 license = "MIT"

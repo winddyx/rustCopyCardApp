@@ -315,16 +315,20 @@ fn run(cli: Cli) -> Result<i32> {
             }),
         }
     };
-    // 复制失败会作为 `Err` 直接返回（退出码 1）。
-    let copy = engine::copy_tree_with_observers(&source, &target_root, &engine_opts, &observers)?;
+    // 复制阶段之前就安装信号处理：这样即使 SIGINT 只发给 rcca 本身（kill、服务管理、
+    // IDE 停止按钮等），rcca 也能把信号转发给外部引擎，不会留下继续写目标的孤儿进程。
+    install_signal_handler(&stats);
+
+    // 复制失败会作为 `Err` 直接返回（退出码 1）；中断则返回 130 并跳过汇总。
+    let copy =
+        engine::copy_tree_with_observers(&source, &target_root, &engine_opts, &observers, &stats)?;
     // 复制完成后对齐进度条的前半程字节数，使校验阶段从 50% 起步。
     stats
         .copied_bytes
         .store(manifest.total_bytes, Ordering::Relaxed);
 
     // ---------- 阶段 4：逐个文件双向同时计算哈希并比较 ----------
-    // 复制期间不拦截 Ctrl-C；从校验阶段开始由 rcca 接管优雅收尾。
-    install_signal_handler(&stats);
+    // 校验阶段复用同一个处理函数：第一次 Ctrl-C 在文件之间停下并打印汇总，第二次立即退出。
 
     let verify_opts = verify::Options {
         // 每次读取 1 MiB，兼顾系统调用次数与内存占用。
@@ -420,10 +424,13 @@ fn verify_failed(report: &verify::VerifyReport) -> usize {
     report.mismatched.len() + report.missing.len() + report.errors.len()
 }
 
-/// 安装 Ctrl-C 处理函数：第一次请求优雅收尾，第二次立即结束进程。
+/// 安装 Ctrl-C 处理函数：第一次请求优雅停止，第二次立即结束进程。
 ///
-/// 校验只在文件之间检查取消标志，单个超大文件的哈希期间无法中断；把第二个信号当作
-/// "立刻退出"（退出码 130 保持一致），用户因此始终有一个强制收尾的手段。
+/// 第一次信号会置位取消标志，并把 SIGINT 转发给正在运行的拷贝引擎（见
+/// `Stats::request_stop`）：复制阶段停下引擎后返回 130，校验阶段则在当前文件
+/// 结束后停下并打印汇总。校验只在文件之间检查取消标志，单个超大文件的哈希期间
+/// 无法中断；把第二个信号当作"立刻退出"（退出码 130 保持一致），用户因此始终
+/// 有一个强制收尾的手段。
 ///
 /// `ctrlc::set_handler` 要求闭包 `'static` 且可在其他线程执行，
 /// 因此同样用 `move` 把 `Arc` 的克隆送入闭包。返回值忽略：
@@ -434,12 +441,12 @@ fn install_signal_handler(stats: &Arc<Stats>) {
     // 信号计数放在闭包里：0 表示还没收到过信号。
     let signals = AtomicUsize::new(0);
     let _ = ctrlc::set_handler(move || {
+        // 先请求停止：置位取消标志并通知引擎，第二次信号也要先把引擎停掉再退出。
+        stats.request_stop();
         // `fetch_add` 返回增加前的值：第一次是 0，之后都不再是 0。
-        if signals.fetch_add(1, Ordering::SeqCst) == 0 {
-            // `SeqCst` 保证校验线程一定能看到这个置位。
-            stats.cancel.store(true, Ordering::SeqCst);
-        } else {
-            // 第二次直接结束进程：不打印汇总，目标里可能留着未校验的文件。
+        if signals.fetch_add(1, Ordering::SeqCst) > 0 {
+            // 第二次直接结束进程：强制结束引擎，不打印汇总，目标里可能留着未校验的文件。
+            stats.force_stop();
             std::process::exit(130);
         }
     });
@@ -576,7 +583,11 @@ fn probe_name(attempt: usize) -> String {
     }
 }
 
-/// 删除目标卷上遗留的临时文件，返回删除的数量。
+/// 删除目标卷上遗留的临时条目，返回删除的临时文件数量。
+///
+/// 覆盖两种形态：直接以临时名命名的文件，以及 `--delay-updates` 留下的
+/// `.~tmp~` 暂存目录。后者必须整目录删除——里面的文件名是原始文件名，按名字
+/// 逐个判断不会命中，这正是旧实现清不掉中断残留的原因。
 fn clean_stale(root: &Path) -> usize {
     let mut removed = 0usize;
     let mut pending = vec![root.to_path_buf()];
@@ -590,17 +601,48 @@ fn clean_stale(root: &Path) -> usize {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
+            let name = entry.file_name();
+            // 目录按名字判断：暂存目录内的文件名是正常的，不能再逐个筛。
             if file_type.is_dir() {
-                pending.push(path);
+                if paths::looks_like_tmp(&name) {
+                    let files = count_stale_files(&path);
+                    if fs::remove_dir_all(&path).is_ok() {
+                        removed += files;
+                    }
+                } else {
+                    pending.push(path);
+                }
                 continue;
             }
-            let name = entry.file_name();
+            // 符号链接即使是目录也按普通条目删除，不跟随它进入目标之外。
             if paths::looks_like_tmp(&name) && fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }
     }
     removed
+}
+
+/// 数出暂存目录里的文件数，用于"已清理 N 个残留文件"的提示。
+///
+/// 读目录失败时返回 0：宁可少报，也不因为统计失败而放弃删除整个暂存目录。
+fn count_stale_files(root: &Path) -> usize {
+    let mut count = 0usize;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(entry.path()),
+                Ok(_) => count += 1,
+                Err(_) => {}
+            }
+        }
+    }
+    count
 }
 
 /// 取目标卷的文件系统类型名。

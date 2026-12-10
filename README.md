@@ -110,8 +110,8 @@ verifies nothing and reports `0/0 passed`.
   deleting them.
 - `--verify-no-cache`: bypass the page cache while hashing (macOS `F_NOCACHE`, Linux
   `posix_fadvise`).
-- `--clean-stale`: remove leftover temp files (`.rsync-partial-*`, `.~tmp~*`, `.sy-*.tmp`,
-  `.*.rcptmp`) from the target before starting.
+- `--clean-stale`: remove leftover temp entries (`.rsync-partial-*`, `.~tmp~` staging
+  directories and files, `.sy-*.tmp`, `.*.rcptmp`) from the target before starting.
 - `--color auto|always|never`: colour policy for the progress line, default `auto`.
 
 ## Terminal output
@@ -192,7 +192,7 @@ in two threads (`std::thread::scope`) to overlap reads across separate devices.
 - 2: usage error (source equals or nests with the target, unknown option, ...).
 - 3: preflight failure (source unusable, not enough space, 4 GiB cap on FAT, unreadable
   source file, special file in the source, path rule conflict, target not writable).
-- 130: interrupted with Ctrl-C during verification.
+- 130: interrupted with Ctrl-C during the copy or verification.
 
 ## Behaviour notes
 
@@ -202,12 +202,14 @@ in two threads (`std::thread::scope`) to overlap reads across separate devices.
   them with `--clean-stale`. Files skipped because they are unchanged are left in place.
 - A non-zero exit from the engine aborts the run with exit code 1 and prints the engine's
   stderr; no summary is printed in that case.
-- Ctrl-C is not intercepted during the copy: the signal ends `rcca` and reaches the engine,
-  which may leave `.~tmp~` temp files behind. Only the verification phase installs a
-  handler: the first Ctrl-C stops after the file being hashed (summary printed, exit code
-  130), a second one ends the process at once with 130 and no summary. Verification only
-  checks the flag between files, so the second signal is the way out of a long single-file
-  hash.
+- Ctrl-C during the copy sets the stop request and forwards `SIGINT` to the engine, so an
+  interrupt sent only to `rcca` (`kill`, service managers, IDE stop buttons) still stops
+  the copy instead of leaving the engine writing to the target. `rcca` waits for the engine
+  and exits with 130 without a summary; `.~tmp~` staging entries may remain and are removed
+  by `--clean-stale` on the next run. During verification the first Ctrl-C stops after the
+  file being hashed (summary printed, exit code 130), a second one ends the process at once
+  with 130 and no summary. Verification only checks the flag between files, so the second
+  signal is the way out of a long single-file hash.
 - Verification compares the XXH64 of source and target from `rcca`'s own manifest, and both
   sides must be regular files: a target that is a symlink, directory or fifo is reported
   as a problem instead of being hashed through. The copy engine replaces a symlink at the
@@ -231,7 +233,7 @@ make lint
 ```
 
 The integration tests run against the engine that is installed on the test machine
-(same-directory `oc-rsync` or system `rsync`). `make test` reports 67 unit tests and 32
+(same-directory `oc-rsync` or system `rsync`). `make test` reports 67 unit tests and 33
 integration tests.
 
 ## License

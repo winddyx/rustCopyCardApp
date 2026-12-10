@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 
 use crate::error::{Error, Result};
+use crate::stats::Stats;
 
 use super::output::Parser;
 use super::{CopyStats, Observers, Options};
@@ -236,14 +237,23 @@ fn escape_filter_glob(rel: &str) -> String {
 }
 
 /// 调用外部引擎执行目录镜像，解析输出并返回统计信息。
+///
+/// `stats` 用于登记引擎进程号：Ctrl-C 到达 rcca 时，信号处理线程据此把 SIGINT
+/// 转发给引擎，并置位取消标志。引擎结束或启动失败时通过 `EngineSlot` 清除进程号。
 pub fn run(
     source: &Path,
     target: &Path,
     opts: &Options,
     observers: &Observers,
+    stats: &Stats,
 ) -> Result<CopyStats> {
     let engine = find_engine()?;
     let args = build_args(source, target, opts);
+
+    // 信号可能在定位引擎期间到达：此时不必再启动一个马上要被停掉的进程。
+    if stats.stop_requested() {
+        return Err(interrupted());
+    }
 
     let mut command = Command::new(&engine.program);
     command
@@ -259,6 +269,15 @@ pub fn run(
         ))
     })?;
 
+    // 登记后立即持有清理守卫：此后任何提前返回都会清掉进程号，不会误伤复用的 pid。
+    stats.attach_engine(child.id());
+    let _slot = EngineSlot { stats };
+    // 如果信号恰好在 spawn 与 attach 之间到达，处理线程当时看不到进程号，
+    // 这里补发一次，保证引擎同样收到 SIGINT。
+    if stats.stop_requested() {
+        stats.request_stop();
+    }
+
     // stderr 与 stdout 必须同时读，否则任一管道写满后子进程会阻塞。
     let stderr = child
         .stderr
@@ -271,17 +290,27 @@ pub fn run(
         .take()
         .ok_or_else(|| Error::copy("cannot capture the copy engine's stdout"))?;
     let mut parser = Parser::new();
-    stream_lines(stdout, |line| parser.feed(line, observers)).map_err(|err| {
-        Error::copy(format!(
+    if let Err(err) = stream_lines(stdout, |line| parser.feed(line, observers)) {
+        // 读输出失败时不能让引擎继续在后台写目标：先终止再回收。
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::copy(format!(
             "reading {} output failed: {err}",
             engine.kind.label()
-        ))
-    })?;
+        )));
+    }
 
     let status = child
         .wait()
         .map_err(|err| Error::copy(format!("waiting for {} failed: {err}", engine.kind.label())))?;
+    // 引擎已被回收，先清掉进程号：此后到达的信号不应再向这个（可能被复用的）pid 发信号。
+    stats.detach_engine();
     let stderr = stderr.join().unwrap_or_default();
+
+    // 中断优先：引擎可能因为收到 SIGINT 而以非零状态退出，这不算复制失败。
+    if stats.stop_requested() {
+        return Err(interrupted());
+    }
 
     if !status.success() {
         return Err(Error::copy(format!(
@@ -292,6 +321,22 @@ pub fn run(
     }
 
     Ok(parser.finish())
+}
+
+/// 中断时的统一错误：不打印汇总，由 `main` 映射成退出码 130。
+fn interrupted() -> Error {
+    Error::interrupted("the copy was stopped; the target may hold unverified files")
+}
+
+/// 引擎进程号的清理守卫：`run` 的每条返回路径都会经过 `Drop`。
+struct EngineSlot<'a> {
+    stats: &'a Stats,
+}
+
+impl Drop for EngineSlot<'_> {
+    fn drop(&mut self) {
+        self.stats.detach_engine();
+    }
 }
 
 /// 把输出流同时按 `\r` 与 `\n` 切成行。

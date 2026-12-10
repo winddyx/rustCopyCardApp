@@ -336,6 +336,89 @@ fn nested_source_inside_target_is_usage_error() {
 
 #[cfg(unix)]
 #[test]
+fn interrupting_rcca_stops_the_copy_engine() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 集成测试必须能控制“同目录的 oc-rsync”：把 rcca 复制到临时目录，
+    // 并在旁边放一个只会写心跳、等待 SIGINT 的脚本，避免依赖本机安装的引擎。
+    let bin = TempDir::new().unwrap();
+    let program = bin.path().join("rcca");
+    fs::copy(assert_cmd::cargo::cargo_bin("rcca"), &program).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let engine = bin.path().join("oc-rsync");
+    fs::write(
+        &engine,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+eval target=\${$#}
+echo $$ > "$target/engine.pid"
+: > "$target/engine-alive"
+trap 'rm -f "$target/engine-alive"; exit 130' INT TERM
+: > "$target/engine-ready"
+while :; do
+  sleep 0.2
+  echo tick >> "$target/engine-heartbeat"
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let src = TempDir::new().unwrap();
+    write_file(src.path(), "a.bin", b"payload");
+    let dst = TempDir::new().unwrap();
+
+    // 只把 SIGINT 发给 rcca 本身（`kill`、服务管理、IDE 的停止按钮都是这种投递方式），
+    // 而不是终端里的整个前台进程组。
+    let mut child = StdCommand::new(&program)
+        .arg(src.path())
+        .arg(dst.path())
+        .arg("--quiet")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let pid_file = dst.path().join("engine.pid");
+    let ready_file = dst.path().join("engine-ready");
+    let mut engine_pid = None;
+    for _ in 0..100 {
+        // 等引擎装好信号处理器再发信号，否则脚本会在 trap 生效前被默认动作杀掉。
+        if ready_file.exists() {
+            if let Ok(text) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    engine_pid = Some(pid);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let engine_pid = engine_pid.expect("the fake engine must start");
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGINT);
+    }
+    let status = child.wait().unwrap();
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "an interrupted copy exits with 130: {status:?}"
+    );
+
+    // 引擎必须已经收到转发的信号、删除存活标记，并被 rcca 回收；
+    // 否则中断后它仍会继续写目标。
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !dst.path().join("engine-alive").exists(),
+        "the copy engine must not be left running after rcca exits"
+    );
+    let still_exists = unsafe { libc::kill(engine_pid, 0) } == 0;
+    assert!(!still_exists, "the copy engine must be reaped");
+}
+
+#[cfg(unix)]
+#[test]
 fn sigint_never_leaves_a_partial_final_file() {
     const SIZE: usize = 256 * 1024 * 1024;
     let src = TempDir::new().unwrap();

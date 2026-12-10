@@ -10,6 +10,7 @@ pub mod output;
 use std::path::Path;
 
 use crate::error::Result;
+use crate::stats::Stats;
 
 /// 传给外部拷贝引擎的选项。
 #[derive(Debug, Clone)]
@@ -58,16 +59,23 @@ impl Observers {
 }
 
 /// 把源目录单向镜像到目标目录（无进度回调）。
+///
+/// 没有外部信号来源，因此使用一份独立的统计：取消标志永远不会被置位。
 pub fn copy_tree(source: &Path, target: &Path, opts: &Options) -> Result<CopyStats> {
-    copy_tree_with_observers(source, target, opts, &Observers::noop())
+    let stats = Stats::new();
+    copy_tree_with_observers(source, target, opts, &Observers::noop(), &stats)
 }
 
 /// 把源目录单向镜像到目标目录，并通过 `observers` 实时上报进度。
+///
+/// `stats` 同时承载取消标志和引擎进程号：Ctrl-C 到来时，rcca 通过它把 SIGINT
+/// 转发给引擎，并在引擎被回收后返回 `Error::Interrupted`（退出码 130）。
 pub fn copy_tree_with_observers(
     source: &Path,
     target: &Path,
     opts: &Options,
     observers: &Observers,
+    stats: &Stats,
 ) -> Result<CopyStats> {
-    external::run(source, target, opts, observers)
+    external::run(source, target, opts, observers, stats)
 }
