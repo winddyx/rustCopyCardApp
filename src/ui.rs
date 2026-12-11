@@ -1,7 +1,7 @@
 //! 运行期间绘制的那一行进度：阶段、整体百分比、已完成/总量字节和文件计数。
 //!
 //! 没有进度条、没有速度、没有剩余时间估计。这一行在 stderr 上原地重绘。
-//! 当 stderr 不是终端或指定了 `--quiet` 时完全不绘制，此时 stdout 只有结果汇总。
+//! 当 stderr 不是终端时完全不绘制，此时 stdout 只有结果汇总。
 
 // 绘制工作放在独立线程里定时进行，业务线程只负责更新几个原子变量。
 // 这样复制和校验的热路径上不必做任何 IO，也不会被终端写入速度拖慢。
@@ -147,7 +147,7 @@ pub struct Live {
 }
 
 impl Live {
-    /// 当 `enabled` 为假（stderr 不是终端或指定了 `--quiet`）时不绘制，也不启动线程。
+    /// 当 `enabled` 为假（stderr 不是终端）时不绘制，也不启动线程。
     ///
     /// 返回一个二元组：`Live` 负责停止与清理，`LiveHandle` 交给业务代码更新数值。
     pub fn start(stats: Arc<Stats>, enabled: bool, style: Style) -> (Self, LiveHandle) {

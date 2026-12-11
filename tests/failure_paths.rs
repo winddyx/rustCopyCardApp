@@ -24,6 +24,131 @@ fn write_file(root: &Path, rel: &str, data: &[u8]) {
     fs::write(path, data).unwrap();
 }
 
+/// 伪终端会话：进度行只在 stderr 是终端时绘制，所以测试给子进程一对伪终端，
+/// 再从主端读到阶段文本，把它当作"复制已结束、校验已开始"的确定信号。
+#[cfg(unix)]
+mod pty {
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, RawFd};
+    use std::process::{Child, Command, Output, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// 子进程，以及它写在 stderr 上的原始字节。
+    pub struct Session {
+        child: Child,
+        // 进度行带 `\r` 与转义序列，且可能被拆成多次读取，因此按字节累积后再匹配。
+        seen: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Session {
+        /// 用伪终端的从端作 stderr 启动命令；stdout 仍是管道，留给汇总。
+        pub fn spawn(mut command: Command) -> Self {
+            let (master, slave) = open_pty();
+            command.stdout(Stdio::piped());
+            // `from_raw_fd` 接管从端的所有权；`command` 析构时父进程这一侧随之关闭。
+            command.stderr(unsafe { Stdio::from_raw_fd(slave) });
+            let child = command.spawn().expect("spawning rcca under a pty");
+            drop(command);
+
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&seen);
+            std::thread::spawn(move || {
+                let mut master = unsafe { File::from_raw_fd(master) };
+                let mut buffer = [0u8; 512];
+                // 子进程退出后主端读到 EOF 或 EIO，两种都按读取结束处理。
+                while let Ok(read) = master.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    match sink.lock() {
+                        Ok(mut seen) => seen.extend_from_slice(&buffer[..read]),
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self { child, seen }
+        }
+
+        /// 子进程号，供测试发送信号。
+        pub fn id(&self) -> u32 {
+            self.child.id()
+        }
+
+        /// 等 stderr 上出现指定文本；超时返回 `false`。
+        pub fn wait_for(&self, needle: &str, within: Duration) -> bool {
+            let needle = needle.as_bytes();
+            let deadline = Instant::now() + within;
+            while Instant::now() < deadline {
+                if let Ok(seen) = self.seen.lock() {
+                    if seen.windows(needle.len()).any(|window| window == needle) {
+                        return true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+
+        /// 收集退出状态与 stdout 上的汇总。
+        pub fn finish(self) -> Output {
+            self.child.wait_with_output().expect("waiting for rcca")
+        }
+    }
+
+    /// 分配一对伪终端，返回主端与从端。
+    ///
+    /// 终端固定成 100 列：进度行会按终端宽度省略字段，太窄时连阶段标签都会被截断，
+    /// 固定尺寸让测试不依赖运行环境的终端宽度。两侧都设 `FD_CLOEXEC`，否则测试期间
+    /// 启动的其他子进程会继承它们，主端等不到 EOF。
+    fn open_pty() -> (RawFd, RawFd) {
+        let mut master: RawFd = -1;
+        let mut slave: RawFd = -1;
+        // `ws_col` 至少要能放下标签与百分比，100 列足够显示全部字段。
+        let mut size = libc::winsize {
+            ws_row: 40,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // 两个平台只有参数常量性不同：Linux 收 `*const`，macOS 收 `*mut`。
+        #[cfg(target_os = "macos")]
+        let created = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        #[cfg(not(target_os = "macos"))]
+        let created = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut size as *mut libc::winsize as *const libc::winsize,
+            )
+        };
+        assert_eq!(
+            created,
+            0,
+            "openpty failed: {}",
+            std::io::Error::last_os_error()
+        );
+        for fd in [master, slave] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0, "fcntl(F_GETFD) failed");
+            let updated = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+            assert_eq!(updated, 0, "fcntl(F_SETFD) failed");
+        }
+        (master, slave)
+    }
+}
+
 #[test]
 fn target_inside_source_is_usage_error() {
     let src = TempDir::new().unwrap();
@@ -370,4 +495,58 @@ fn sigint_never_leaves_a_partial_final_file() {
             status.code()
         );
     }
+}
+
+/// 校验阶段的中断语义：第一次 SIGINT 只请求优雅停止，校验在文件之间停下，
+/// 汇总照常写到 stdout 并标记中断，退出码 130。复制阶段的中断由上一个测试覆盖。
+#[cfg(unix)]
+#[test]
+fn sigint_during_verification_reports_an_interrupted_summary() {
+    const FILES: usize = 4000;
+    const SIZE: usize = 8 * 1024;
+
+    // 足够多的文件让校验阶段持续到进度行至少刷新一次，测试才有稳定的观测点。
+    let src = TempDir::new().unwrap();
+    let dst = TempDir::new().unwrap();
+    let blob = vec![0x5Au8; SIZE];
+    for index in 0..FILES {
+        write_file(src.path(), &format!("f{index:05}.bin"), &blob);
+    }
+    // 先把目标填满；之后每次运行只剩快检与校验，不搬运任何数据，
+    // 因此中断不会改变目标内容。
+    rcca().arg(src.path()).arg(dst.path()).assert().success();
+
+    // 进度行出现 `VERIFY` 时复制已经结束、`copying` 已清零，此后的信号必然走
+    // "优雅停止"分支。用阶段文本而不是按耗时比例等待，测试结果与机器快慢无关。
+    let mut command = StdCommand::new(assert_cmd::cargo::cargo_bin("rcca"));
+    command.arg(src.path()).arg(dst.path());
+    let session = pty::Session::spawn(command);
+    assert!(
+        session.wait_for("VERIFY", Duration::from_secs(300)),
+        "the progress line never reached the verification phase"
+    );
+    let signalled = unsafe { libc::kill(session.id() as i32, libc::SIGINT) };
+    assert_eq!(
+        signalled,
+        0,
+        "SIGINT arrived after rcca exited: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let output = session.finish();
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "a gracefully interrupted verification exits with 130"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("! Interrupted"),
+        "the interrupted run marks the summary: {stdout}"
+    );
+    // 中断也要留下完整结果块：进度行在 stderr，汇总只在 stdout。
+    assert!(
+        stdout.contains("Verify"),
+        "the interrupted run still prints the summary: {stdout}"
+    );
 }

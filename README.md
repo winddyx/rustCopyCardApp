@@ -1,108 +1,170 @@
 # rustCopyCardApp
 
-Camera card mirror and verification tool, binary name `rcca`. Everything runs inside one
-process: preflight checks, the source manifest, a serial single-file mirror, two-way
-simultaneous XXH64 verification, the live progress line, the summary and the exit codes.
-The copy itself reuses the local-copy module of the vendored `oc-rsync`
-([oferchen/rsync](https://github.com/oferchen/rsync), GPL-3.0-or-later) under
-`vendor/oc-rsync`; no external engine binary is started or needed.
+相机卡镜像与校验工具，二进制名 `rcca`。一切都在一个进程内完成：前置检查、源目录清单、
+单文件串行镜像、双向同时 XXH64 校验、单行进度、结果汇总与退出码。拷贝本身复用
+vendor 下 `oc-rsync`（[oferchen/rsync](https://github.com/oferchen/rsync)，GPL-3.0-or-later）
+的本地拷贝模块，不启动任何外部引擎进程。
 
-## Build
+## 运行流程
+
+`rcca <source> <target>` 依次执行以下阶段。
+
+### 参数解析与控制台准备
+
+- 只有两个位置参数：源目录与目标目录。其余任何参数都是用法错误（退出码 2），
+  clap 打印帮助后直接退出，此时尚未产生任何副作用。
+- Windows 上若 stdout 是控制台，把输出代码页切到 UTF-8（65001），保证中文目录名与
+  `·`、`✓` 等字符不乱码，退出前恢复原代码页；输出被重定向时不做任何事。
+
+### 阶段 1：前置检查
+
+1. 源路径规范化（解析符号链接与 `.`/`..`），源必须是目录，否则退出码 3。
+2. 目标先在不创建任何东西的前提下解析成规范绝对路径（字面规范化，再对最长存在前缀
+   做 canonicalize），然后做嵌套检查：源与目标不能相同、不能互相嵌套。被拒绝的命令
+   不会在源介质上留下空目录（退出码 2）。
+3. 通过检查后才创建目标目录（`create_dir_all`），随后再次规范化并复查嵌套——符号链接
+   可能让两次结果不同。
+4. 可写探测：真实写入探测文件 `.rcca-probe-<pid>`（`create_new` 创建，最多尝试 4 个
+   候选名，写入成功后删除）。事先放好的同名符号链接无法把写入引到别处；目录确实
+   不可写时退出码 3。
+5. 清理上次中断留下的临时条目：`.sy-*.tmp` 文件、`.~tmp~` 暂存目录（整目录删除）、
+   `.rsync-partial-*`、`.*.rcptmp`；有删除时在 stderr 打印数量。
+6. 取目标卷的文件系统类型（macOS 读名称；Linux 把魔数映射为 msdos/exfat）与可用空间
+   快照。任一项拿不到（当前的 Windows 构建）就跳过对应检查并在 stderr 警告，
+   绝不静默失败。
+
+### 阶段 2：遍历源目录，生成清单
+
+- 显式栈遍历（不递归、不跟随符号链接），收集每个常规文件的相对路径、大小与 mtime，
+  按路径排序；每扫描 256 个条目向进度行报告一次。
+- 遍历出错（目录读不到等）报前置检查失败（退出码 3）；路径规则冲突同样挡住（退出码 3）：
+  路径总长（Windows 按 259 个 UTF-16 码元、macOS 1023 字节、Linux 4095 字节）、单段
+  255、Windows 保留名与非法字符、源文件名与保留临时模式撞车。
+- 符号链接：拷贝模块会复制它们，但 rcca 无法计算哈希，因此计数并在 stderr 给一行
+  提示，绝不静默丢弃。
+- 特殊文件（管道、套接字、设备节点）：拷贝模块只处理常规文件与符号链接，读管道会
+  永久阻塞，因此前置检查直接拒绝（退出码 3），并指出第一个条目的位置。
+- 逐个打开常规文件确认可读：读不了的文件从清单移除、以字面过滤规则排除出拷贝、
+  计数并各记一条问题（附打开失败的原因）；其余树照常镜像与校验，运行结束时退出码 1。
+- 剩余空间检查：需要源字节的 102%（给临时文件与原地替换留余量）再加 64 MiB，
+  不足则退出码 3。
+- FAT 系列 4 GiB 单文件上限：清单里有文件超限即退出码 3，避免复制到一半失败。
+- 刻意没有"清单为空就早退"的分支：空清单也照常跑一遍拷贝——删除目标里多出的文件、
+  建立空目录、复制符号链接。
+
+### 阶段 3：镜像拷贝（进程内引擎）
+
+- 以 `<source>/`（尾部带分隔符：复制目录内容而不是目录本身）与目标目录两个操作数调用
+  vendored 引擎的 `LocalCopyPlan`。
+- 选项固定，没有任何命令行开关：递归、保留符号链接/权限/时间戳、`delay_updates` 暂存、
+  镜像删除语义（删除目标里多出的条目）。
+- 前置检查筛出的不可读文件以锚定的字面过滤规则传入（glob 元字符已转义），引擎不会
+  尝试读取它们。
+- `delay_updates` 把新文件放进 `.~tmp~` 暂存目录，传输完成后统一改名到位：最终文件名
+  不会承载半截内容；目标路径上的符号链接被替换，而不是被穿过。
+- 快检：大小与 mtime 两侧一致的常规文件跳过传输，计为 skipped；字节仍计入前半程进度，
+  文件数不计。
+- 记录桥把引擎记录翻译成进度回调：完成的常规文件计字节与文件数，快检命中只计字节；
+  传输中的进度上报与完成记录之间用飞行字节数对账，同一份字节不会被计数两次。
+- 信号处理在拷贝开始前安装：拷贝期间的任何信号都直接退出（130）且不打印汇总——
+  进程内拷贝无法中途安全暂停；`delay_updates` 暂存与下次运行开头的清理是安全网。
+- 拷贝失败直接中止运行：退出码 1，打印错误，不打印汇总。
+
+### 阶段 4：双向校验
+
+- 按文件串行（job=1），避免多文件并发对存储卡造成随机寻道抖动。
+- 打开之前先用 `symlink_metadata` 确认源与目标都是常规文件：目标是符号链接、目录或
+  管道时记为问题，绝不穿过它计算哈希——跟随符号链接会把源穿过目标来哈希，把没复制
+  过来的文件误报为已校验；打开管道会永久阻塞。
+- 哈希前与复制前的清单比对稳定性（大小变化，或 mtime 变化超出 2 秒容差）；哈希后再
+  比对一次，防止哈希期间源被改写而误删目标。
+- 单个文件内部，源与目标在两条作用域线程里同时读取并计算哈希（`std::thread::scope`），
+  1 MiB 分块，XXH64（种子 0），重叠跨设备的读取；两侧都顺序流式读，无随机访问。
+- 哈希不一致：目标文件就地改名为 `<name>.error`（已存在的 `.error` 被覆盖；Windows 上
+  先清除只读位），保留现场便于排查；最终文件名从此只代表"已校验通过"。
+- 目标缺失、读取失败、源不稳定各记一条问题；"已检查字节"只计入源端确实被哈希过的文件。
+- 取消标志在文件之间检查：第一次 Ctrl-C 在当前文件哈希结束后停下（打印汇总，退出码
+  130），第二次立即退出（130，不打印汇总）。标志只在文件之间生效，第二个信号因此是
+  脱出单个超大文件哈希的手段。
+
+### 阶段 5：汇总与退出码
+
+- 停掉进度行，合并全部问题（preflight 跳过的不可读文件、拷贝阶段问题、校验的不一致/
+  缺失/出错），汇总打印到 stdout。
+- 问题计数来自原子计数器与校验报告：互斥锁即使中毒计数也不丢，失败的运行不会退化成
+  退出码 0。样例列表有上限（32 条、64 KiB），打印时最多列前 20 条，余量以
+  `... N more` 提示。
+- 退出码优先级：中断（130）高于任何问题（1），全部通过为 0。
+
+## 构建
 
 ```bash
-make dist               # release build: wipe dist/, build every target, write checksums
-cargo build --release   # current platform only, binary at target/release/rcca
+make dist               # 发布构建：清空 dist/，构建全部目标，写校验和
+cargo build --release   # 仅当前平台，二进制在 target/release/rcca
 ```
 
-`make dist` produces five `rcca` artifacts and `SHA256SUMS`:
+`make dist` 产出五个 `rcca` 工件与 `SHA256SUMS`：
 
-- `dist/rcca-macos-arm64`: macOS arm64.
-- `dist/rcca-windows-x64.exe`: Windows x64.
-- `dist/rcca-linux-x64`: Linux x86-64, static musl.
-- `dist/rcca-linux-armv7`: Linux ARMv7 hard-float (Raspberry Pi 2/3 in 32-bit mode),
-  static musl.
-- `dist/rcca-linux-armv8`: Linux ARMv8 / aarch64, static musl.
-- `dist/SHA256SUMS`: SHA-256 of the five binaries, verify with
-  `cd dist && shasum -a 256 -c SHA256SUMS`.
+- `dist/rcca-macos-arm64`：macOS arm64。
+- `dist/rcca-windows-x64.exe`：Windows x64。
+- `dist/rcca-linux-x64`：Linux x86-64，静态 musl。
+- `dist/rcca-linux-armv7`：Linux ARMv7 硬浮点（32 位模式的树莓派 2/3），静态 musl。
+- `dist/rcca-linux-armv8`：Linux ARMv8 / aarch64，静态 musl。
+- `dist/SHA256SUMS`：五个二进制的 SHA-256，用
+  `cd dist && shasum -a 256 -c SHA256SUMS` 校验。
 
-The copy engine is linked into `rcca` from the vendored source with
-`default-features = false` plus `lazy-metadata`, so the cross builds stay pure Rust
-(no zstd/lz4/xattr C dependencies). The four build patches needed for this repository
-are documented in `vendor/oc-rsync/PATCHES.md`.
+拷贝引擎以 `default-features = false` 加 `lazy-metadata` 从 vendor 源码编进 `rcca`，
+交叉构建因此保持纯 Rust（没有 zstd/lz4/xattr 等 C 依赖）。本仓库需要的构建补丁
+记录在 `vendor/oc-rsync/PATCHES.md`。
 
-The three Linux binaries are fully static (no glibc, no OpenSSL shared library), so they
-run on any distribution. Cross toolchains needed on macOS:
+三个 Linux 二进制完全静态（无 glibc、无 OpenSSL 共享库），可在任何发行版运行。
+macOS 上需要的交叉工具链：
 
 ```bash
 rustup target add x86_64-unknown-linux-musl armv7-unknown-linux-musleabihf aarch64-unknown-linux-musl
-rustup target add x86_64-pc-windows-gnu     # Windows, plus: brew install mingw-w64
-brew install zig                            # C compiler/sysroot for the musl targets
+rustup target add x86_64-pc-windows-gnu     # Windows，另需 brew install mingw-w64
+brew install zig                            # musl 目标的 C 编译器/sysroot
 ```
 
-`scripts/zig-cc.sh` and `scripts/zig-ar.sh` wrap `zig` as the cross C compiler;
-`rust-lld` from the toolchain does the linking. Every `make dist` run wipes `dist/` first,
-so no stale artifact survives.
+`scripts/zig-cc.sh` 与 `scripts/zig-ar.sh` 把 `zig` 包装成交叉 C 编译器；链接由工具链的
+`rust-lld` 完成。`make dist` 每次先清空 `dist/`，不会留下旧工件。
 
-Other entry points: `make test` runs every test, `make lint` runs clippy plus the
-format check, `make clean` removes `target/` and `dist/`.
+其他入口：`make test` 运行全部测试，`make lint` 运行 clippy 与格式检查，`make clean`
+删除 `target/` 与 `dist/`。
 
-## Usage
+## 用法
 
 ```bash
 rcca <source> <target>
 ```
 
-There are no options: `rcca` has exactly one job. The contents of the source directory
-are mirrored into the target root (a one-way mirror: files and directories in the target
-that do not exist in the source are deleted), then every regular file is verified by
-reading both sides and comparing XXH64 hashes.
+没有选项：`rcca` 只做一件事。源目录的内容被镜像到目标根（单向镜像：目标里源中不存在的
+文件与目录会被删除），随后每个常规文件通过读取两侧并比较 XXH64 哈希来校验。
 
-The mirror runs on every invocation, including a source that holds no regular files: an
-empty source directory deletes the target's extra files, a source with only symlinks
-copies those links, and a tree of empty directories is created on the target. Such a run
-verifies nothing and reports `0/0 passed`.
+镜像在每次调用时都执行，包括源里没有常规文件的情况：空源目录会删除目标里多出的文件，
+只含符号链接的源会复制那些链接，空目录树会在目标上建立。这样的运行不校验任何文件，
+报告 `0/0 passed`。
 
-At startup `rcca` removes leftover temp entries from the target (`.rsync-partial-*`,
-`.~tmp~` staging directories and files, `.sy-*.tmp`, `.*.rcptmp`) left by an interrupted
-previous run, and prints how many it removed.
+## 行为说明
 
-## Behaviour
+- 拷贝是单文件串行的：源端顺序读、目标端顺序写，缓冲 I/O 依赖系统页缓存，不对卡或
+  磁盘做随机访问。符号链接、权限位与修改时间被保留。
+- 不可读的源文件被跳过：每个都以字面过滤规则排除出拷贝、作为一条问题列出（附打开失败
+  的原因），运行以退出码 1 结束。其余树照常镜像与校验。
+- 校验失败的目标文件就地改名为 `<name>.error`（已存在的 `.error` 被覆盖），最终文件名
+  因此始终代表"已校验通过"，被拒绝的内容留在盘上供检查。
+- 拷贝把每个新文件暂存在 `.~tmp~` 目录里，传输完成后才改名到位，目标里不会出现承载
+  半截内容的最终文件名。因未变化而跳过的文件原地不动。
+- 拷贝错误以退出码 1 中止运行并打印错误，这种情况不打印汇总。
+- 校验比较的是 rcca 自己清单里的源与目标 XXH64，两侧都必须是常规文件：目标是符号链接、
+  目录或管道时报告为问题，而不是穿过它哈希。拷贝用复制出的文件替换目标路径上的符号
+  链接，而不是写穿它。
+- 剩余空间检查假设完整拷贝（源字节的 102% 加 64 MiB）。在 rcca 读不到卷信息的平台
+  （当前的 Windows 构建），剩余空间与 4 GiB FAT 检查被跳过，改为打印警告，绝不静默。
 
-- The copy is single-file serial: the source is read sequentially and the target written
-  sequentially, with buffered I/O backed by the system page cache. Nothing random-accesses
-  the card or the disk. Symlinks, permission bits and modification times are preserved.
-- Unreadable source files are skipped: each is excluded from the copy via a literal
-  filter rule, listed once as a problem (with the reason the open failed), and the run
-  exits 1. The rest of the tree is mirrored and verified as usual.
-- A target file that fails verification is renamed to `<name>.error` in place (an existing
-  `.error` file is overwritten), so a final file name always means "verified" while the
-  rejected content stays on disk for inspection.
-- The copy stages every new file in a `.~tmp~` holding directory and renames it into place
-  only after the transfer completes, so the target never holds a final name with half the
-  content. Files skipped because they are unchanged are left in place.
-- A copy error aborts the run with exit code 1 and prints the error; no summary is printed
-  in that case.
-- Ctrl-C during the copy ends the process at once with 130 and no summary (the in-process
-  copy cannot be paused mid-file); `.~tmp~` entries may remain and are removed at the
-  start of the next run. During verification the first Ctrl-C stops after the file being
-  hashed (summary printed, exit code 130), a second one ends the process at once with 130
-  and no summary. Verification only checks the flag between files, so the second signal is
-  the way out of a long single-file hash.
-- Verification compares the XXH64 of source and target from `rcca`'s own manifest, and both
-  sides must be regular files: a target that is a symlink, directory or fifo is reported
-  as a problem instead of being hashed through. The copy replaces a symlink at the target
-  path with the copied file instead of writing through it.
-- Symbolic links are copied as links but are not verified (only regular files are); a
-  one-line note on stderr says so.
-- The free-space preflight assumes a full copy (102% of the source bytes plus 64 MiB). On
-  platforms where `rcca` cannot read the volume (the current Windows build), the
-  free-space and 4 GiB FAT checks are skipped and a warning is printed instead of failing
-  silently.
+## 终端输出
 
-## Terminal output
-
-While running there is exactly one line of text, redrawn in place. No progress bars, no
-speed, no ETA:
+运行期间恰好一行文本，原地重绘。没有进度条、没有速度、没有剩余时间：
 
 ```
 SCAN   128 files
@@ -111,28 +173,24 @@ VERIFY   75%    5.5/11.0 GiB  96/128
 VERIFY  100%   11.0/11.0 GiB  128/128
 ```
 
-- Phase labels `SCAN` / `COPY` / `VERIFY` are padded to 6 columns, so the file column
-  starts at column 8 and never moves when the phase changes.
-- The percentage covers the whole run: the denominator is twice the total source bytes,
-  the copy fills the first half and verification the second. During the copy the
-  numerator grows in real time with the bytes reported by the copy module, and is aligned
-  to the manifest total when the copy ends; during verification it grows with the bytes
-  actually read (both sides are read, so that count is halved). A fully successful run
-  ends with the numerator equal to the denominator. When the denominator is 0 (every
-  source file is empty) the percentage column shows `-`.
-- The byte columns after the percentage cover one phase only, so their denominator is the
-  total source bytes itself, never twice that amount. The copy is measured in copied
-  bytes, and verification restarts from zero and is measured in verified bytes (one side
-  of the two reads). Numbers and denominator use the denominator's unit and a fixed width,
-  so the digits never shift while the line is redrawn.
-- The last column is the file count, `done/total`: during the copy it counts regular
-  files actually transferred; during verification it counts files already checked
-  (passed, failed or missing). No file name is shown. On a narrow terminal the count is
-  dropped first, then the byte columns, leaving label and percentage.
-- Colour follows the environment: `NO_COLOR`, `TERM=dumb` or a non-TTY stderr disable it.
-  The label is dim, everything else uses the default colour.
+- 阶段标签 `SCAN` / `COPY` / `VERIFY` 补齐到 6 列，文件列因此从第 8 列开始，阶段切换
+  时不会移动。
+- 百分比覆盖整个运行：分母是源总字节数的两倍，拷贝填前半程，校验填后半程。拷贝期间
+  分子随拷贝模块上报的字节实时增长，拷贝结束时对齐清单总量；校验期间随实际读到的字节
+  增长（两侧都读，该计数减半）。完全成功的运行以分子等于分母结束。分母为 0（源文件
+  全是空文件）时百分比列显示 `-`。
+- 百分比之后的字节列只覆盖一个阶段，分母是源总字节数本身，从不是两倍：拷贝以已复制
+  字节计量，校验从零重新起算、以已校验字节计量（两次读取中的一侧）。分子分母同单位、
+  同宽度，重绘时数字不左右移动。
+- 最后一列是文件计数 `done/total`：拷贝阶段计真正搬运的常规文件，校验阶段计已检查完
+  的文件（通过、失败或缺失都算）。不显示文件名。终端窄时先丢文件计数，再丢字节列，
+  只剩标签与百分比。
+- 进度行由独立线程每 100 毫秒刷新，内容不变就不重写；stderr 不是终端时完全不绘制，
+  也不启动线程。
+- 颜色跟随环境：`NO_COLOR`、`TERM=dumb` 或非 TTY 的 stderr 都会关闭。标签为暗色，
+  其余用默认色。Windows 上控制台无法开启 ANSI 转义处理时不绘制进度行。
 
-The summary on stdout looks like this:
+stdout 上的汇总长这样：
 
 ```
 SRC  /Volumes/CARD/DCIM
@@ -146,44 +204,36 @@ DST  /backup/card-01
   ✓ All files copied and verified
 ```
 
-`Files` is the manifest (elapsed time at the end), `Copy` is the copy module's accounting
-(`created` includes directory and symlink entries), `Transfer` counts the regular files
-actually moved (finished transfers only, symlinks excluded), and `Verify` reports the
-files checked, their total size and how many passed; a file that was never hashed (target
-missing, source changed) contributes nothing to that size. On failure the last line
-becomes `! Failed: N problems, listed below` with an indented list of up to 20 examples;
-the number is the real total. On Ctrl-C it becomes `! Interrupted: …` and the exit code
-is 130.
+`Files` 是清单（末尾为总耗时），`Copy` 是拷贝模块的口径（`created` 含目录与符号链接
+条目），`Transfer` 只计真正搬运的常规文件（仅完成的传输，符号链接除外），`Verify`
+报告检查过的文件数、总字节数与通过数；从未被哈希的文件（目标缺失、源变化）不计入该
+字节数。失败时最后一行变成 `! Failed: N problems, listed below` 并附最多 20 条的缩进
+列表；N 是真实总数。Ctrl-C 中断时变成 `! Interrupted: …`，退出码 130。
 
-Progress goes to stderr and stdout carries only the summary, so
-`rcca source target > log.txt` yields clean text. When stderr is not a TTY nothing is
-drawn and no thread is started: stderr stays empty.
+进度走 stderr，stdout 只有汇总，因此 `rcca source target > log.txt` 得到干净文本。
+stderr 不是终端时什么都不绘制、不启动线程：stderr 保持为空。
 
-Both phases process files serially. Within each file during `VERIFY`, source and target are read and hashed simultaneously
-in two threads (`std::thread::scope`) to overlap reads across separate devices.
+## 退出码
 
-## Exit codes
+- 0：拷贝与校验全部成功。
+- 1：拷贝失败、校验失败，或有被跳过的不可读源文件。
+- 2：用法错误（源与目标相同或互相嵌套、未知选项等）。
+- 3：前置检查失败（源不可用、空间不足、FAT 4 GiB 上限、源中有特殊文件、路径规则
+  冲突、目标不可写）。
+- 130：拷贝或校验期间被 Ctrl-C 中断。
 
-- 0: copy and verification both succeeded.
-- 1: copy failure, verification failure, or skipped unreadable source files.
-- 2: usage error (source equals or nests with the target, unknown option, ...).
-- 3: preflight failure (source unusable, not enough space, 4 GiB cap on FAT, special file
-  in the source, path rule conflict, target not writable).
-- 130: interrupted with Ctrl-C during the copy or verification.
-
-## Tests
+## 测试
 
 ```bash
 make test
 make lint
 ```
 
-`make test` reports 54 unit tests and 31 integration tests. The integration tests run the
-real binary end to end; no engine installation is needed on the test machine.
+`make test` 报告 54 个单元测试与 32 个集成测试。集成测试端到端运行真实二进制，测试机
+上不需要安装任何引擎。
 
-## License
+## 许可证
 
-GPL-3.0-or-later, see [LICENSE](LICENSE). `rcca` links the local-copy module of the
-vendored `oc-rsync`, which is derived from [oferchen/rsync](https://github.com/oferchen/rsync)
-v0.6.4 and licensed under GPL-3.0-or-later (`vendor/oc-rsync/LICENSE`); the combined work
-is therefore distributed under the same license.
+GPL-3.0-or-later，见 [LICENSE](LICENSE)。`rcca` 链接了 vendored `oc-rsync` 的本地拷贝
+模块，它源自 [oferchen/rsync](https://github.com/oferchen/rsync) v0.6.4，按
+GPL-3.0-or-later 授权（`vendor/oc-rsync/LICENSE`）；合并后的作品因此以同一许可证分发。

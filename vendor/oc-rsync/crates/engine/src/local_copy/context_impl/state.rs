@@ -102,6 +102,10 @@ impl<'a> CopyContext<'a> {
                         level_i32,
                     ),
                 ),
+                // rcca patch: Lz4 is the only variant beyond Zlib/Zstd, so the
+                // wildcard exists only when lz4 is enabled; without it the arm
+                // is unreachable (see PATCHES.md).
+                #[cfg(feature = "lz4")]
                 _ => None,
             }
         } else {

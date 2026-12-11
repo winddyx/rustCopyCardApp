@@ -3,7 +3,7 @@
 ## Identity
 
 - Package `rustcopycardapp`; library and binary are both `rcca` (`[lib]` / `[[bin]]` in
-  `Cargo.toml`). Current version is `5.0.0`.
+  `Cargo.toml`). Current version is `5.1.0`.
 - Working branch `v5`; branches `v1`/`v2`/`v3`/`v4` keep the earlier engines for reference
   (hand-written, embedded sy, embedded oc-rsync, external engine process). The v5 line
   runs everything in one process: the copy reuses the vendored `oc-rsync` local-copy
@@ -88,7 +88,7 @@
   `zig` for the musl Linux targets. `scripts/zig-cc.sh` / `scripts/zig-ar.sh` wrap zig as
   the C compiler and `rust-lld` links. armv7 additionally links an empty `libatomic.a`
   (ARMv7 has native 64-bit atomics) that the recipe creates under `target/armv7-support`.
-- `make test` (`cargo test`): 54 unit tests in `src/`, 31 integration tests in `tests/`
+- `make test` (`cargo test`): 54 unit tests in `src/`, 32 integration tests in `tests/`
   (`cli_flow.rs`, `failure_paths.rs`). Integration tests run the real binary end to end;
   no engine installation is needed on the test machine.
 - `make lint`: `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
