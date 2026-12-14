@@ -142,12 +142,11 @@ pub fn render(summary: &Summary) -> Vec<String> {
             // 每条缩进四格，`one_line` 保证多行文本不会破坏版式。
             lines.push(format!("    - {}", one_line(failure)));
         }
-        // 计数是权威值：样例本身有上限，若不补这一行，长列表看起来就像已经完整。
-        if MAX_PRINTED_FAILURES < summary.failure_count {
-            lines.push(format!(
-                "    ... {} more",
-                summary.failure_count - MAX_PRINTED_FAILURES
-            ));
+        // 计数是权威值：样例本身有上限，且单条过长还会被字节预算整条丢弃，
+        // 因此"还有多少没打印"必须按实际打印条数算，否则样例被丢弃时会少报。
+        let printed = summary.failures.len().min(MAX_PRINTED_FAILURES);
+        if printed < summary.failure_count {
+            lines.push(format!("    ... {} more", summary.failure_count - printed));
         }
     }
 
@@ -332,6 +331,18 @@ mod tests {
         let lines = render(&summary);
         // `lines.last()` 返回 `Option<&String>`，`unwrap` 后与字面量比较。
         assert_eq!(lines.last().unwrap(), "    ... 80 more", "{lines:?}");
+    }
+
+    #[test]
+    fn the_more_count_accounts_for_examples_dropped_by_the_byte_budget() {
+        let mut summary = base();
+        // 只保留了 3 条样例（其余被字节预算整条丢弃），计数却记了 25 个问题。
+        summary.failures = (0..3).map(|i| format!("f{i}")).collect();
+        summary.failure_count = 25;
+        let lines = render(&summary);
+        // 打印 3 条，未打印的是 25 - 3 = 22 条，账目必须平衡；
+        // 旧口径按 20 减会写成 "... 5 more"，少报。
+        assert_eq!(lines.last().unwrap(), "    ... 22 more", "{lines:?}");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 ## Identity
 
 - Package `rustcopycardapp`; library and binary are both `rcca` (`[lib]` / `[[bin]]` in
-  `Cargo.toml`). Current version is `6.0.1`.
+  `Cargo.toml`). Current version is `6.0.2`.
 - Working branch `v6`; branch `v5` keeps the vendored-engine implementation for reference,
   and branches `v1`/`v2`/`v3`/`v4` keep the earlier engines (hand-written, embedded sy,
   embedded oc-rsync, external engine process). The v6 line removes the vendored engine
@@ -82,7 +82,7 @@
   `zig` is only used for the empty `libatomic.a` on armv7 (ARMv7 has native 64-bit
   atomics) that the recipe creates under `target/armv7-support`. v6 has no C
   dependencies, so `rust-lld` links the static musl targets directly.
-- `make test` (`cargo test`): unit tests in `src/` (67 at the time of writing). Nothing
+- `make test` (`cargo test`): unit tests in `src/` (70 at the time of writing). Nothing
   external is needed on the test machine.
 - `make lint`: `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
 
@@ -113,9 +113,12 @@
   renames them into place, so a final name never holds half the content. A target symlink
   at a copied path is replaced, not followed (the link itself is removed first, on every
   platform).
-- A mismatching target file is renamed to `<name>.error` (existing `.error` overwritten,
-  read-only bits cleared first via `clear_readonly`). A final file name therefore means
-  "verified", except a file skipped as unreadable, which is never verified.
+- A mismatching target file is renamed to the quarantine name `<name>.error`; when that
+  name is taken by another manifest entry (file, dir, symlink) or by an excluded unreadable
+  file's old copy, a numbered variant (`.error2`, `.error3`, …) is used instead, so the
+  rename never clobbers legitimate content. Unoccupied `.error` is overwritten, read-only
+  bits cleared first via `clear_readonly`. A final file name therefore means "verified",
+  except a file skipped as unreadable, which is never verified.
 - Quick-check skips (same size and mtime) avoid the copy, but verification still re-reads
   the whole manifest: the hash is the only thing that catches a tampered target.
 

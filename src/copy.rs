@@ -365,7 +365,7 @@ fn create_symlinks(
             }
         }
 
-        make_symlink(&dst_link, &point_to).map_err(|err| {
+        make_symlink(&dst_link, &point_to, &src_link).map_err(|err| {
             Error::copy(format!(
                 "cannot create the symlink {}: {err}",
                 dst_link.display()
@@ -377,15 +377,23 @@ fn create_symlinks(
 }
 
 /// 创建符号链接（Unix）：`symlink(指向, 链接位置)`。
+///
+/// `source_link` 只被 Windows 版用于类型判定，Unix 的 `symlink(2)` 不需要它，
+/// 因此参数加下划线前缀表示未使用。
 #[cfg(unix)]
-fn make_symlink(link: &Path, point_to: &Path) -> io::Result<()> {
+fn make_symlink(link: &Path, point_to: &Path, _source_link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(point_to, link)
 }
 
-/// 创建符号链接（Windows）：区分文件链接与目录链接，跟随一次源链接判断类型。
+/// 创建符号链接（Windows）：区分文件链接与目录链接。
+///
+/// 类型判定跟随源链接本身（`source_link`）：相对指向与 `..` 由操作系统按链接
+/// 所在目录的真实语义解析。原实现对 `point_to`（链接里存的原始内容，通常是
+/// 相对路径）直接 `fs::metadata`，会按进程当前工作目录解析——几乎总是错的位置，
+/// 把目录链接误建成文件链接。悬空链接无法判定类型，缺省按文件链接处理。
 #[cfg(windows)]
-fn make_symlink(link: &Path, point_to: &Path) -> io::Result<()> {
-    if fs::metadata(point_to)
+fn make_symlink(link: &Path, point_to: &Path, source_link: &Path) -> io::Result<()> {
+    if fs::metadata(source_link)
         .map(|meta| meta.is_dir())
         .unwrap_or(false)
     {
@@ -397,7 +405,7 @@ fn make_symlink(link: &Path, point_to: &Path) -> io::Result<()> {
 
 /// 其余平台没有符号链接实现，如实报错而不是静默跳过。
 #[cfg(not(any(unix, windows)))]
-fn make_symlink(_link: &Path, _point_to: &Path) -> io::Result<()> {
+fn make_symlink(_link: &Path, _point_to: &Path, _source_link: &Path) -> io::Result<()> {
     Err(io::Error::other(
         "symlinks are not supported on this platform",
     ))

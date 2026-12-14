@@ -275,7 +275,9 @@ fn render(state: &LiveHandle, stats: &Stats, width: usize, style: Style) -> Stri
     if phase == Phase::Scan {
         // 扫描阶段还不知道总字节数，因此只显示文件数，也没有百分比可言。
         let scanned = state.scanned.load(Ordering::Relaxed);
-        return format!("{label} {scanned} files");
+        // 与其他阶段同一契约：按终端宽度截断，窄终端上也不超宽换行，
+        // 保住"单行原地重绘"。宽度足够时 `truncate_end` 原样返回。
+        return truncate_end(&format!("{label} {scanned} files"), width);
     }
 
     // 总字节数在扫描结束时写入；两倍作为百分比的整个运行分母。
@@ -523,6 +525,18 @@ mod tests {
         let line = render(&handle, &Stats::new(), 80, Style::PLAIN);
         // 标签补到 6 列后再跟一个空格，所以 "SCAN" 后面是三个空格。
         assert_eq!(line, "SCAN   128 files");
+    }
+
+    #[test]
+    fn scan_phase_fits_narrow_terminals() {
+        let handle = view(Phase::Scan, 0);
+        handle.set_scanned(123456);
+        // 扫描行与其他阶段同一契约：任何终端宽度下都不能超宽（单行原地重绘）。
+        // 覆盖到 1 列：`truncate_end` 在极窄时退化为省略号。
+        for width in [1usize, 2, 3, 5, 10, 16, 20, 40, 120] {
+            let line = render(&handle, &Stats::new(), width, Style::PLAIN);
+            assert!(line.width() <= width, "too wide at {width}: {line}");
+        }
     }
 
     #[test]

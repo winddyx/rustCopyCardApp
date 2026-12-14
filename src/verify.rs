@@ -3,15 +3,16 @@
 //! 仅按单文件串行调度（job=1），避免多文件并发对存储卡造成随机寻道抖动；
 //! 对单个文件则在 `std::thread::scope` 内同时开启源端与目标端两条读取流水线。
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use xxhash_rust::xxh64::Xxh64;
 
-use crate::paths::error_rel_path;
-use crate::scan::Entry;
+use crate::paths::{error_rel_path, error_rel_path_indexed, RelPath};
+use crate::scan::{Entry, Manifest};
 use crate::stats::Stats;
 
 /// 校验结果汇总。
@@ -114,8 +115,12 @@ enum Outcome {
 /// 按清单逐项校验目标文件（job=1 串行调度，单文件内源与目标双向同时读取哈希）。
 ///
 /// `chunk` 是每次读取的块大小，也决定源端与目标端各自的缓冲区大小。
+///
+/// `excluded` 是 preflight 筛出的不可读文件集合：它们不在清单里，但目标里的旧副本
+/// 受保护，校验失败的隔离改名不能覆盖它们，因此与清单条目一起构成"期望集合"。
 pub fn run(
-    files: &[Entry],
+    manifest: &Manifest,
+    excluded: &HashSet<RelPath>,
     source: &Path,
     target: &Path,
     chunk: usize,
@@ -125,12 +130,29 @@ pub fn run(
     let mut src_buf = vec![0u8; chunk];
     let mut dst_buf = vec![0u8; chunk];
 
-    for entry in files {
+    // 期望集合：清单里的文件、目录、符号链接，加上不可读文件，全部是相对路径。
+    // 改名隔离前用它判断目标名字是否已被合法内容占用（见 `quarantine_path`）。
+    let mut expected: HashSet<&Path> = HashSet::with_capacity(
+        manifest.files.len() + manifest.dirs.len() + manifest.links.len() + excluded.len(),
+    );
+    expected.extend(manifest.files.iter().map(|e| e.rel.as_path()));
+    expected.extend(manifest.dirs.iter().map(|d| d.as_path()));
+    expected.extend(manifest.links.iter().map(|l| l.as_path()));
+    expected.extend(excluded.iter().map(|e| e.as_path()));
+
+    for entry in &manifest.files {
         if stats.stop_requested() {
             break;
         }
-        let (outcome, checked_bytes) =
-            verify_one(entry, source, target, stats, &mut src_buf, &mut dst_buf);
+        let (outcome, checked_bytes) = verify_one(
+            entry,
+            &expected,
+            source,
+            target,
+            stats,
+            &mut src_buf,
+            &mut dst_buf,
+        );
         report.checked_bytes += checked_bytes;
         // 文件计数按“处理完”统计：通过、缺失、不一致和读取失败都算一个。
         stats.verified_files.fetch_add(1, Ordering::Relaxed);
@@ -156,6 +178,7 @@ pub fn run(
 /// 返回结果以及"该文件是否真的被读过"的字节数。
 fn verify_one(
     entry: &Entry,
+    expected: &HashSet<&Path>,
     source: &Path,
     target: &Path,
     stats: &Stats,
@@ -227,9 +250,10 @@ fn verify_one(
         (Ok(a), Ok(b)) if a == b => Outcome::Matched,
         (Ok(a), Ok(b)) => {
             let mut message = format!("{rel}: hash mismatch (source {a:016X}, target {b:016X})");
-            // 校验失败的目标文件改名为 `<原名>.error`：保留现场便于排查，
-            // 最终文件名从此只代表"已校验通过"。目标已存在同名 `.error` 时直接覆盖。
-            let err_rel = error_rel_path(entry.rel.as_path());
+            // 校验失败的目标文件改名为隔离名：保留现场便于排查，最终文件名从此只代表
+            // "已校验通过"。隔离名若被清单里的其他合法条目或不可读文件的旧副本占用，
+            // 改用带序号的变体（见 `quarantine_path`）；未被占用时直接覆盖同名 `.error`。
+            let err_rel = quarantine_path(entry.rel.as_path(), expected);
             let bad = target.join(&err_rel);
             clear_readonly(&dst);
             clear_readonly(&bad);
@@ -245,6 +269,27 @@ fn verify_one(
     };
 
     (outcome, checked_bytes)
+}
+
+/// 为校验失败的目标文件挑选隔离名。
+///
+/// 默认是 `<name>.error`；但这个名字若被期望集合（清单里的文件、目录、符号链接，
+/// 或不可读文件的旧副本）占用，改名就会覆盖合法内容——被覆盖的条目随后校验又必然
+/// 失配，制造虚假失败。此时追加数字序号（`.error2`、`.error3`……）直到找到未占用的
+/// 名字。期望集合是有限的，序号循环必然在有限步内返回。
+fn quarantine_path(rel: &Path, expected: &HashSet<&Path>) -> PathBuf {
+    let first = error_rel_path(rel);
+    if !expected.contains(first.as_path()) {
+        return first;
+    }
+    let mut index = 2u32;
+    loop {
+        let candidate = error_rel_path_indexed(rel, index);
+        if !expected.contains(candidate.as_path()) {
+            return candidate;
+        }
+        index += 1;
+    }
 }
 
 /// 把单个条目与复制前记录的清单比较。
@@ -328,7 +373,14 @@ mod tests {
         // 用真实扫描生成清单，避免手工构造 `Entry`。
         let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
         let stats = Stats::new();
-        let report = run(&manifest.files, src.path(), dst.path(), CHUNK, &stats);
+        let report = run(
+            &manifest,
+            &HashSet::new(),
+            src.path(),
+            dst.path(),
+            CHUNK,
+            &stats,
+        );
         assert_eq!(report.matched, 0);
         assert_eq!(report.mismatched.len(), 1);
         // 校验失败的目标文件被改名为 `.error`，原最终文件名不再存在。
@@ -349,7 +401,8 @@ mod tests {
         fs::write(dst.path().join("f.bin.error"), b"stale").unwrap();
         let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
         let report = run(
-            &manifest.files,
+            &manifest,
+            &HashSet::new(),
             src.path(),
             dst.path(),
             CHUNK,
@@ -358,6 +411,43 @@ mod tests {
         assert_eq!(report.mismatched.len(), 1);
         // 覆盖后 `.error` 的内容是本次校验失败的文件（"abd"），不是旧内容。
         assert_eq!(fs::read(dst.path().join("f.bin.error")).unwrap(), b"abd");
+    }
+
+    #[test]
+    fn mismatch_rename_does_not_clobber_another_manifest_file() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        // 清单里同时有 `f.bin` 与 `f.bin.error`：前者校验失败时若直接改名到
+        // `f.bin.error`，会覆盖后者的合法副本，后者随即又判失配，制造虚假失败。
+        fs::write(src.path().join("f.bin"), b"abc").unwrap();
+        fs::write(src.path().join("f.bin.error"), b"def").unwrap();
+        // 目标：`f.bin` 被换（与源同大小，快检跳过，由校验抓出），
+        // `f.bin.error` 是正确副本。
+        fs::write(dst.path().join("f.bin"), b"xyz").unwrap();
+        fs::write(dst.path().join("f.bin.error"), b"def").unwrap();
+        let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
+        let stats = Stats::new();
+        let report = run(
+            &manifest,
+            &HashSet::new(),
+            src.path(),
+            dst.path(),
+            CHUNK,
+            &stats,
+        );
+        // 只有 `f.bin` 失配；`f.bin.error` 正常通过。
+        assert_eq!(report.matched, 1);
+        assert_eq!(report.mismatched.len(), 1, "{:?}", report.mismatched);
+        // 隔离名让开被占用的 `.error`，改用带序号的变体。
+        assert!(
+            report.mismatched[0].contains("f.bin.error2"),
+            "{:?}",
+            report.mismatched
+        );
+        // 合法的 `f.bin.error` 完好，坏副本落在 `f.bin.error2`，原最终名不再存在。
+        assert_eq!(fs::read(dst.path().join("f.bin.error")).unwrap(), b"def");
+        assert_eq!(fs::read(dst.path().join("f.bin.error2")).unwrap(), b"xyz");
+        assert!(!dst.path().join("f.bin").exists());
     }
 
     /// 构造一对源/目标目录：`good` 个内容一致的文件，`bad` 个内容不一致的。
@@ -382,7 +472,14 @@ mod tests {
         let (src, dst) = fixture(12, 3);
         let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
         let stats = Stats::new();
-        let report = run(&manifest.files, src.path(), dst.path(), CHUNK, &stats);
+        let report = run(
+            &manifest,
+            &HashSet::new(),
+            src.path(),
+            dst.path(),
+            CHUNK,
+            &stats,
+        );
         assert_eq!(report.matched, 12);
         assert_eq!(report.mismatched.len(), 3);
         assert_eq!(report.missing.len(), 0);
@@ -396,7 +493,8 @@ mod tests {
         let (src, dst) = fixture(4, 6);
         let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
         let report = run(
-            &manifest.files,
+            &manifest,
+            &HashSet::new(),
             src.path(),
             dst.path(),
             CHUNK,
@@ -417,7 +515,8 @@ mod tests {
         let (src, dst) = fixture(3, 1);
         let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
         let report = run(
-            &manifest.files,
+            &manifest,
+            &HashSet::new(),
             src.path(),
             dst.path(),
             CHUNK,
@@ -436,7 +535,8 @@ mod tests {
         fs::write(src.path().join("f.bin"), b"abc").unwrap();
         let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
         let report = run(
-            &manifest.files,
+            &manifest,
+            &HashSet::new(),
             src.path(),
             dst.path(),
             CHUNK,
@@ -456,7 +556,8 @@ mod tests {
         fs::create_dir(dst.path().join("f.bin")).unwrap();
         let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
         let report = run(
-            &manifest.files,
+            &manifest,
+            &HashSet::new(),
             src.path(),
             dst.path(),
             CHUNK,
@@ -481,7 +582,8 @@ mod tests {
 
             let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
             let report = run(
-                &manifest.files,
+                &manifest,
+                &HashSet::new(),
                 src.path(),
                 dst.path(),
                 CHUNK,
@@ -514,7 +616,8 @@ mod tests {
 
         let manifest = crate::scan::scan(src.path(), dst.path()).unwrap();
         let report = run(
-            &manifest.files,
+            &manifest,
+            &HashSet::new(),
             src.path(),
             dst.path(),
             CHUNK,

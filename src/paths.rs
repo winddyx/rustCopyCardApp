@@ -102,6 +102,21 @@ impl RelPath {
 ///
 /// 在原名后追加 `.error` 后缀，保留原名便于对照排查；再次校验失败时同名覆盖。
 pub fn error_rel_path(rel: &Path) -> PathBuf {
+    join_error_suffix(rel, OsString::from(ERROR_SUFFIX))
+}
+
+/// `error_rel_path` 的带序号变体：`.error2`、`.error3`……
+///
+/// `.error` 这个名字本身被清单里的其他条目（或不可读文件的旧副本）占用时，
+/// 校验失败文件改用它隔离，避免改名覆盖合法内容。
+pub fn error_rel_path_indexed(rel: &Path, index: u32) -> PathBuf {
+    let mut suffix = OsString::from(ERROR_SUFFIX);
+    suffix.push(index.to_string());
+    join_error_suffix(rel, suffix)
+}
+
+/// 拼接"父目录 + 文件名 + 后缀"，`error_rel_path` 与其序号变体共用。
+fn join_error_suffix(rel: &Path, suffix: OsString) -> PathBuf {
     // `parent()` 对只有文件名的路径返回 `Some("")` 而不是 `None`，
     // 但为了覆盖极端情况仍用 `unwrap_or_else` 兜底（传闭包，只有需要时才构造默认值）。
     let parent = rel.parent().unwrap_or_else(|| Path::new(""));
@@ -110,7 +125,7 @@ pub fn error_rel_path(rel: &Path) -> PathBuf {
     let mut bad_name = OsString::new();
     // `push` 直接追加一段 `OsStr`，不经过字符串转换。
     bad_name.push(name);
-    bad_name.push(ERROR_SUFFIX);
+    bad_name.push(suffix);
     // 父目录为空串说明文件就在源根目录下，此时不能再 `join`，否则会多出一个分隔符。
     if parent.as_os_str().is_empty() {
         // 文件就在源根目录下，没有父目录可拼；`PathBuf::from(OsString)` 拥有所有权。

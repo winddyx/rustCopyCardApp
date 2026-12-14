@@ -105,10 +105,11 @@ fn run(cli: Cli) -> Result<i32> {
 
     // 不可读文件以相对路径集合传入：拷贝模块不读取它们，删除扫描也保护它们在
     // 目标里的旧副本。集合查找代替 glob 规则，文件名里的任何字符都按字面处理。
+    // 这里克隆一份：`excluded` 本身还要留给校验阶段，隔离改名不能覆盖这些旧副本。
     let copy_opts = CopyOptions {
         // 镜像语义固定开启，命令行不提供关闭的开关。
         delete: true,
-        excluded,
+        excluded: excluded.clone(),
     };
     // 复制阶段之前就安装信号处理。v6 的拷贝在进程内执行且无法中途安全暂停
     // （读写循环不能被打断后继续），因此复制期间的任何信号都直接退出（130）；
@@ -136,6 +137,7 @@ fn run(cli: Cli) -> Result<i32> {
     // 校验、停进度行、组装汇总与退出码映射都在 `verify_and_report` 里。
     Ok(verify_and_report(
         &manifest,
+        &excluded,
         &source,
         &target_root,
         &copy,
@@ -370,8 +372,12 @@ fn progress_observer(stats: &Arc<Stats>) -> Observers {
 /// 阶段 4 与汇总：校验、停进度行、组装汇总、映射退出码。
 ///
 /// 退出码：130 中断（优先）；1 有失败；0 全部通过。
+// 阶段 4 的入口要同时拿到清单、排除集合、两个根目录、拷贝统计、全局统计、进度行与
+// 起始时刻，参数天然多；为凑参数个数再包一层结构体没有收益。
+#[allow(clippy::too_many_arguments)]
 fn verify_and_report(
     manifest: &scan::Manifest,
+    excluded: &HashSet<paths::RelPath>,
     source: &Path,
     target_root: &Path,
     copy_stats: &copy::CopyStats,
@@ -380,8 +386,8 @@ fn verify_and_report(
     started: Instant,
 ) -> i32 {
     // 校验阶段复用同一个处理函数：第一次 Ctrl-C 在文件之间停下并打印汇总，第二次立即退出。
-    // 这里同时借用清单、两个根目录、块大小与统计；返回一份报告，不抛错误。
-    let verify_report = verify::run(&manifest.files, source, target_root, VERIFY_CHUNK, stats);
+    // 这里同时借用清单、排除集合、两个根目录、块大小与统计；返回一份报告，不抛错误。
+    let verify_report = verify::run(manifest, excluded, source, target_root, VERIFY_CHUNK, stats);
     // 校验结束后立刻停掉进度行，让随后的汇总独占输出。
     live.finish();
 
