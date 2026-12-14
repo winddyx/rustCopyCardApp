@@ -1,4 +1,4 @@
-//! rcca 的入口：前置检查与遍历，用内置的 `oc-rsync` 本地拷贝模块镜像目录，
+//! rcca 的入口：前置检查与遍历，用清单驱动的拷贝模块镜像目录，
 //! 再做 rcca 核心的双向 XXH64 校验，
 //! 最后把结果映射成退出码。
 
@@ -19,9 +19,9 @@ use clap::Parser;
 use rcca::cli::Cli;
 // 控制台准备：Windows 上的 UTF-8 代码页切换与恢复。
 use rcca::console;
-// `Options as EngineOptions` 起了别名：本文件后面还有一个 `verify::Options`，
+// `Options as CopyOptions` 起了别名：本文件后面还有一个 `verify::Options`，
 // 重名时用别名能避免写全路径。
-use rcca::engine::{self, Observers, Options as EngineOptions};
+use rcca::copy::{self, Observers, Options as CopyOptions};
 use rcca::error::{Error, Result};
 use rcca::paths;
 use rcca::report::{self, Summary};
@@ -124,7 +124,7 @@ fn run(cli: Cli) -> Result<i32> {
     // 真正写一个探测文件来确认可写，而不是只看权限位。
     check_writable(&target_root)?;
     // 每次运行都清理上次中断留下的临时文件（替代旧版的 `--clean-stale`）：
-    // `delay_updates` 暂存目录与半截的临时文件如果不先清掉，可能混进镜像结果。
+    // `.~tmp~` 暂存目录与半截的临时文件如果不先清掉，可能混进镜像结果。
     {
         let removed = clean_stale(&target_root);
         if removed > 0 {
@@ -182,15 +182,16 @@ fn run(cli: Cli) -> Result<i32> {
     }
 
     // 拷贝会复制符号链接但 rcca 无法对其计算哈希，因此要明确提示，不能从计数里悄悄消失。
-    if manifest.skipped_symlinks > 0 {
-        let (noun, verb) = if manifest.skipped_symlinks == 1 {
+    let symlink_count = manifest.links.len();
+    if symlink_count > 0 {
+        let (noun, verb) = if symlink_count == 1 {
             ("symlink is", "was")
         } else {
             ("symlinks are", "were")
         };
         live.println(&format!(
             "rcca: {} {noun} copied but not verified ({verb} not checked)",
-            manifest.skipped_symlinks
+            symlink_count
         ));
     }
     // 特殊文件（管道、套接字、设备节点）不能进镜像：前置检查直接拒绝，并指出第一个条目的位置。
@@ -263,24 +264,13 @@ fn run(cli: Cli) -> Result<i32> {
     view.set_files(manifest.files.len());
     view.set_phase(Phase::Copy);
 
-    // 统一以 `/` 拼接相对路径片段，保证 Windows 上子目录排除规则也能被拷贝模块正确匹配。
-    let skipped_rels: Vec<String> = unreadable
-        .iter()
-        .map(|(rel, _)| {
-            rel.as_path()
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("/")
-        })
-        .collect();
-    let engine_opts = EngineOptions {
+    // 不可读文件以相对路径集合传入：拷贝模块不读取它们，删除扫描也保护它们在
+    // 目标里的旧副本。集合查找代替 glob 规则，文件名里的任何字符都按字面处理。
+    let excluded: HashSet<paths::RelPath> = unreadable.iter().map(|(rel, _)| rel.clone()).collect();
+    let copy_opts = CopyOptions {
         // 镜像语义固定开启，命令行不提供关闭的开关。
         delete: true,
-        exclude: skipped_rels,
+        excluded,
     };
     let observers = {
         let stats_for_bytes = Arc::clone(&stats);
@@ -295,14 +285,14 @@ fn run(cli: Cli) -> Result<i32> {
             }),
         }
     };
-    // 复制阶段之前就安装信号处理。v5 的拷贝在进程内执行且无法中途安全暂停
-    // （记录回调不能打断引擎），因此复制期间的任何信号都直接退出（130）；
-    // `delay_updates` 的暂存与下次运行开头的清理是安全网。
+    // 复制阶段之前就安装信号处理。v6 的拷贝在进程内执行且无法中途安全暂停
+    // （读写循环不能被打断后继续），因此复制期间的任何信号都直接退出（130）；
+    // `.~tmp~` 暂存与下次运行开头的清理是安全网。
     let copying = Arc::new(AtomicBool::new(true));
     install_signal_handler(&stats, &copying);
 
     // 复制失败会作为 `Err` 直接返回（退出码 1）；中断则返回 130 并跳过汇总。
-    let copy = engine::copy_tree_with_observers(&source, &target_root, &engine_opts, &observers)?;
+    let copy = copy::run(&source, &target_root, &manifest, &copy_opts, &observers)?;
     // 复制结束，信号处理从此进入"校验阶段"语义：第一次信号优雅停止。
     copying.store(false, Ordering::SeqCst);
     // 复制完成后对齐进度条的前半程字节数，使校验阶段从 50% 起步。
@@ -398,8 +388,8 @@ fn verify_failed(report: &verify::VerifyReport) -> usize {
 
 /// 安装 Ctrl-C 处理函数，按阶段区分语义。
 ///
-/// 复制阶段（`copying` 为真）：拷贝在进程内执行，记录回调无法中途打断引擎，
-/// 因此任何信号都直接结束进程（退出码 130）。`delay_updates` 把新文件暂存在
+/// 复制阶段（`copying` 为真）：拷贝在进程内执行，读写循环无法中途安全暂停，
+/// 因此任何信号都直接结束进程（退出码 130）。拷贝模块把新文件暂存在
 /// `.~tmp~` 里，最终文件名不会承载半截内容；下次运行开头的清理会收走残留。
 ///
 /// 校验阶段：第一次信号置位取消标志，校验循环在当前文件结束后停下并打印汇总；
@@ -564,7 +554,7 @@ fn probe_name(attempt: usize) -> String {
 
 /// 删除目标卷上遗留的临时条目，返回删除的临时文件数量。
 ///
-/// 覆盖两种形态：直接以临时名命名的文件，以及 `delay_updates` 暂存留下的
+/// 覆盖两种形态：直接以临时名命名的文件，以及拷贝暂存留下的
 /// `.~tmp~` 目录。后者必须整目录删除——里面的文件名是原始文件名，按名字
 /// 逐个判断不会命中，这正是旧实现清不掉中断残留的原因。
 fn clean_stale(root: &Path) -> usize {

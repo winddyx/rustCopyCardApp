@@ -1,7 +1,0 @@
-#!/bin/sh
-set -e
-
-# Nothing to clean up during purge; the system-provided rsync installation
-# remains independent from oc-rsync.
-
-exit 0

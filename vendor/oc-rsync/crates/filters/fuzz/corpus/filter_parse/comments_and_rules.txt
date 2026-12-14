@@ -1,5 +1,0 @@
-# comment line
-; another comment
-
-- *.o
-+ *.c

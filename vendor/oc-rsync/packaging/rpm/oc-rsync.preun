@@ -1,6 +1,0 @@
-#!/bin/sh
-set -e
-
-# No alternative registration means removals are straightforward.
-
-exit 0

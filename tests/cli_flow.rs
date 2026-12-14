@@ -367,7 +367,7 @@ fn clean_stale_removes_leftovers() {
     write_file(dst.path(), ".rsync-partial-a.bin", b"partial");
     write_file(dst.path(), ".~tmp~a.bin.1.0", b"tmp");
     write_file(dst.path(), "sub/.rsync-partial-b.bin", b"nested");
-    // `delay_updates` 中断后留下的是 `.~tmp~` 目录，里面的文件名是正常的，
+    // 拷贝暂存中断后留下的是 `.~tmp~` 目录，里面的文件名是正常的，
     // 必须整目录清理；按文件名筛会漏掉这些残留。v5 起清理在每次运行开头自动执行。
     write_file(dst.path(), ".~tmp~/a.bin", b"partial");
     write_file(dst.path(), ".~tmp~/nested/deep.bin", b"partial");

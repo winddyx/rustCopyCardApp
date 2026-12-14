@@ -40,7 +40,8 @@ ARMV7_SUPPORT := $(CURDIR)/target/armv7-support
 all: dist
 
 # Every run wipes dist/ and rebuilds, so dist/ only ever reflects the current source.
-# v5 carries the copy engine inside the binary: one artifact per platform, nothing else.
+# v6 carries the manifest-driven copy inside the binary: one artifact per platform,
+# nothing else.
 dist:
 	rm -rf $(DIST)
 	@echo "== rcca $(VERSION) =="

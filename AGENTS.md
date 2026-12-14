@@ -3,30 +3,30 @@
 ## Identity
 
 - Package `rustcopycardapp`; library and binary are both `rcca` (`[lib]` / `[[bin]]` in
-  `Cargo.toml`). Current version is `5.1.0`.
-- Working branch `v5`; branches `v1`/`v2`/`v3`/`v4` keep the earlier engines for reference
-  (hand-written, embedded sy, embedded oc-rsync, external engine process). The v5 line
-  runs everything in one process: the copy reuses the vendored `oc-rsync` local-copy
-  module as a linked library, and no engine binary is started.
+  `Cargo.toml`). Current version is `6.0.0`.
+- Working branch `v6`; branch `v5` keeps the vendored-engine implementation for reference,
+  and branches `v1`/`v2`/`v3`/`v4` keep the earlier engines (hand-written, embedded sy,
+  embedded oc-rsync, external engine process). The v6 line removes the vendored engine
+  entirely: the copy is manifest-driven and implemented in `src/copy.rs` with the standard
+  library only; there is no vendored source in the repository any more.
 - Remote `fork` is `git@github.com:winddyx/rustCopyCardApp.git`, the user's own public
   repository (`git push fork main`). Upstream nijaru/sy is never touched (no PRs, no
   issues, no feature requests).
 - Behaviour changes bump `Cargo.toml` and add `git tag -a vX.Y.Z`.
-- License: GPL-3.0-or-later (`LICENSE`, Copyright (c) 2026 winddyx). `rcca` links the
-  vendored `oc-rsync` local-copy module (GPL-3.0-or-later,
-  `vendor/oc-rsync/LICENSE`), so the combined work is GPL-3.0-or-later. Do not reintroduce
-  an MIT-only posture while the engine is linked.
+- License: GPL-3.0-or-later (`LICENSE`, Copyright (c) 2026 winddyx). Since v6 no
+  third-party engine code is linked; every remaining dependency is a permissively licensed
+  crates.io crate. The licence was kept as GPL-3.0-or-later by choice; relaxing it needs an
+  explicit decision from the user.
 
 ## Who does what
 
-- `src/engine/local.rs` drives the copy in-process: `LocalCopyPlan::from_operands` with
-  `<source>/` (trailing separator: mirror the directory contents, not an extra level named
-  after it) and the target, then `execute_with_options_and_handler` with
-  `recursive + links + permissions + times + delay_updates + delete` and the filter set.
-  A `RecordBridge` translates engine records/progress into rcca's `Observers::on_bytes`
-  callback; `in_flight_bytes` prevents double counting between progress and completion.
-- The engine dependency is declared with `default-features = false` plus `lazy-metadata`
-  so the cross builds stay pure Rust (no zstd/lz4/xattr C dependencies).
+- `src/copy.rs` drives the copy in-process, manifest-driven: `scan` produces
+  `files + dirs + links` and the copy applies them in a fixed order — create directories,
+  transfer files (quick-check skip, otherwise stage in `<target>/.~tmp~`, `sync_all`,
+  rename into place), recreate symlinks, delete scan, then metadata (permissions and
+  timestamps; directories last, so deletions cannot disturb their mtime). The manifest is
+  the only source of truth; the copy never re-traverses the source.
+- Every dependency is pure Rust, so the cross builds have no C dependencies.
 - Mirror semantics are fixed: delete is always on, with no percentage cap. There are no
   command-line switches at all: `rcca <source> <target>` is the entire interface. The copy
   runs on every invocation, including a source with no regular files: an empty source still
@@ -34,9 +34,11 @@
   links, and a tree of empty directories still has to be created. Never short-circuit the
   copy because the manifest is empty.
 - Unreadable source files are always skipped (there is no `--skip-unreadable` any more):
-  they are removed from the manifest, excluded from the copy via literal anchored filter
-  rules, counted in `Stats::files_skipped`, recorded as one problem each, and the run
-  exits 1. Do not turn this back into a preflight failure.
+  they are removed from the manifest, passed to the copy as a `HashSet<RelPath>` exclusion
+  set (never read, and their old copies in the target are protected from the delete scan),
+  counted in `Stats::files_skipped`, recorded as one problem each, and the run exits 1.
+  Do not turn this back into a preflight failure, and do not go back to glob filter rules:
+  set lookup treats every character in a file name literally.
 - rcca owns the preflight (path nesting, writable target, free space, 4 GiB cap on FAT,
   special files), the manifest from `src/scan.rs`, the startup temp cleanup, XXH64
   verification in `src/verify.rs`, the single progress line in `src/ui.rs`, the summary in
@@ -53,44 +55,35 @@
 
 ## Copy statistics
 
-- `CopyStats` comes from the engine summary: `files_created` = created regular files +
-  created directories + created symlinks; `files_updated` = `files_copied` minus created
-  regular files; `files_skipped` = quick-check matches (`regular_files_matched`);
-  `files_deleted` = `items_deleted`; `bytes_transferred` = `bytes_copied`.
+- `CopyStats` comes from `src/copy.rs`: `files_created` = new regular files + new
+  directories + new symlinks (existing entries are neither recreated nor counted, so a
+  re-run reports 0); `files_updated` = regular files that already existed at the final path
+  and were retransferred; `files_skipped` = quick-check matches (size equal, mtime within
+  `MTIME_TOLERANCE`); `files_deleted` = entries removed by the delete scan, counted one by
+  single — a failing delete aborts the run, so nothing undeleable is ever counted as
+  deleted; `bytes_transferred` = source sizes of the retransferred files.
 - The progress line's copy counter is `Stats::copied_files`, incremented by the observer
-  only when a regular file finishes (`on_bytes(bytes, true)`); quick-check matches add
+  only when a regular file finishes (`on_bytes(0, true)`); quick-check matches add
   bytes but not file counts.
 - Skipped regular files in the summary are computed in `main.rs` as
   `manifest.files.len() - transferred_files`, plus the preflight's unreadable count.
 - A copy error aborts the run with exit code 1 and prints `rcca: copy failed: ...`; no
   summary is printed. `Error::Copy`'s Display already prefixes "copy failed", so the
-  messages inside `local.rs` must not repeat it.
-
-## vendor/oc-rsync
-
-- Vendored from `oferchen/rsync` `v0.6.4` (commit `94226093b02650dde1e6f264dbfdf9f00716a078`).
-  Keep the full source: the `engine` and `filters` crates are path dependencies of rcca.
-- Four patches, documented in `vendor/oc-rsync/PATCHES.md`: acceptance of the outer
-  repository when finding the workspace root, pure-Rust `zlib-rs` defaults, no jemalloc on
-  musl, and no asm checksum backends on musl. Any vendor change updates `PATCHES.md` in the
-  same commit.
-- The engine crate is GPL-3.0-or-later (`vendor/oc-rsync/LICENSE`) and is linked into
-  `rcca`; that is why rcca itself is GPL-3.0-or-later since v5.
+  messages inside `copy.rs` must not repeat it.
 
 ## Commands
 
 - `make dist`: wipes `dist/`, then builds five targets: `aarch64-apple-darwin`,
   `x86_64-pc-windows-gnu`, `x86_64-unknown-linux-musl`,
   `armv7-unknown-linux-musleabihf`, `aarch64-unknown-linux-musl`. Artifacts are the five
-  `dist/rcca-*` files and `SHA256SUMS` (five entries). There is no separate engine binary
-  any more.
+  `dist/rcca-*` files and `SHA256SUMS` (five entries). Everything is inside the binary.
 - Cross compiling needs the rustup targets above, Homebrew `mingw-w64` for Windows and
   `zig` for the musl Linux targets. `scripts/zig-cc.sh` / `scripts/zig-ar.sh` wrap zig as
   the C compiler and `rust-lld` links. armv7 additionally links an empty `libatomic.a`
   (ARMv7 has native 64-bit atomics) that the recipe creates under `target/armv7-support`.
-- `make test` (`cargo test`): 54 unit tests in `src/`, 32 integration tests in `tests/`
+- `make test` (`cargo test`): 63 unit tests in `src/`, 32 integration tests in `tests/`
   (`cli_flow.rs`, `failure_paths.rs`). Integration tests run the real binary end to end;
-  no engine installation is needed on the test machine.
+  nothing external is needed on the test machine.
 - `make lint`: `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
 
 ## Invariants
@@ -105,20 +98,21 @@
   opening a fifo blocks forever. Keep this check before the hashing.
 - One Ctrl-C handler is installed before the copy starts, with a shared `copying` flag.
   During the copy any signal exits at once with 130 and no summary: the in-process copy
-  cannot be paused mid-file (the record handler cannot interrupt the engine), and
-  `delay_updates` staging plus the next run's startup cleanup are the safety net. During
+  cannot be paused mid-file (the read/write loop is not interruptible), and `.~tmp~`
+  staging plus the next run's startup cleanup are the safety net. During
   verification the first signal asks for a graceful stop (finish the current file, print
   the summary, exit 130), a second one exits immediately with 130 without printing the
   summary. Verification only checks the flag between files, so the second signal is the way
   out of a long single-file hash.
 - Startup cleanup removes temp-named files and entire `.~tmp~` staging directories (whose
   contents use normal file names). Do not go back to filtering only file names: that misses
-  the directory `delay_updates` leaves behind after an interrupt.
+  the directory the copy leaves behind after an interrupt.
 - A copy error aborts the run without a summary. Per-file errors are therefore not
-  individually accumulated by rcca; the engine error string is what the user sees.
-- `delay_updates` stages new files in `.~tmp~` and renames them into place after the
-  transfer, so a final name never holds half the content. A target symlink at a copied
-  path is replaced, not followed.
+  individually accumulated by rcca; the error string from `copy.rs` is what the user sees.
+- The copy stages new files in `.~tmp~`, flushes them with `sync_all`, and only then
+  renames them into place, so a final name never holds half the content. A target symlink
+  at a copied path is replaced, not followed (the link itself is removed first, on every
+  platform).
 - A mismatching target file is renamed to `<name>.error` (existing `.error` overwritten,
   read-only bits cleared first via `clear_readonly`). A final file name therefore means
   "verified", except a file skipped as unreadable, which is never verified.
@@ -130,7 +124,7 @@
 - Exactly one line, redrawn in place on stderr, no bars, no speed, no ETA:
   `label  percentage  done/total bytes  done/total files`. No file name is shown.
 - Percentage denominator is twice the total source bytes: copy fills the first half,
-  verification the second. The copy numerator grows from the record bridge's byte updates
+  verification the second. The copy numerator grows from the copy module's byte updates
   and is aligned to the manifest total when the copy ends; the verify numerator is bytes
   read, halved because both sides are read. When the denominator is 0 (every source file is
   empty) the percentage column shows `-`.
@@ -151,8 +145,8 @@
 - The summary's `Transfer` row counts regular files only and pairs them with the copy
   module's byte totals; the `Verify` row's byte figure covers only the files whose source
   side was actually hashed (`checked_bytes`), so a missing target contributes 0.
-- Symlinks are counted in `Manifest::skipped_symlinks` and reported as a stderr note,
-  never silently dropped. A source that holds only symlinks has an empty manifest but is
+- Symlinks are collected in `Manifest::links` and reported as a stderr note,
+  never silently dropped. A source that holds only symlinks has an empty file list but is
   still copied. Special files never reach the copy: they fail the preflight
   (`skipped_special` and `first_special` only build that message).
 - Both phases are serial. Within each verification file, source and target are read and

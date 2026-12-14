@@ -1,6 +1,6 @@
 [package]
 name = "rustcopycardapp"
-version = "5.1.0"
+version = "6.0.0"
 edition = "2021"
 description = "Camera card verification and copy tool: built-in serial mirror plus bidirectional XXH64 verification"
 license = "GPL-3.0-or-later"
@@ -22,10 +22,6 @@ libc = "0.2"
 terminal_size = "0.4"
 unicode-width = "0.2"
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
-# 内置拷贝引擎：vendor 的 oc-rsync（GPL-3.0-or-later）本地镜像模块，随 rcca 一起编译。
-# default-features = false 避开 zstd/lz4/xattr 等 C 依赖，只保留惰性元数据。
-oc_rsync_engine = { package = "engine", path = "vendor/oc-rsync/crates/engine", default-features = false, features = ["lazy-metadata"] }
-oc_rsync_filters = { package = "filters", path = "vendor/oc-rsync/crates/filters" }
 
 [dev-dependencies]
 assert_cmd = "2"

@@ -37,10 +37,12 @@ pub struct Entry {
 pub struct Manifest {
     // 所有普通文件的条目，最后会按相对路径排序。
     pub files: Vec<Entry>,
+    // 全部目录的相对路径（含空目录）：拷贝模块按清单建立目录结构，根目录本身不在其中。
+    pub dirs: Vec<RelPath>,
+    // 全部符号链接的相对路径：拷贝模块原样重建它们，但 rcca 无法校验。
+    pub links: Vec<RelPath>,
     // 文件大小之和，用于进度分母与剩余空间检查。
     pub total_bytes: u64,
-    // 被跳过的符号链接数：拷贝模块会复制它们，但 rcca 无法校验。
-    pub skipped_symlinks: usize,
     // 特殊文件数（管道、套接字、设备节点）：preflight 直接拒绝，这里只用于给出原因。
     pub skipped_special: usize,
     /// 第一个特殊文件的相对路径，供错误信息指路。
@@ -143,9 +145,13 @@ pub fn scan_with_progress(
                     continue;
                 }
             };
-            // 符号链接会被拷贝模块复制，但 rcca 无法对它计算哈希，因此计入跳过而不是静默丢弃。
+            // 符号链接由拷贝模块原样重建，但 rcca 无法对它计算哈希：记入清单，
+            // 由调用方计数并提示，而不是静默丢弃。
             if file_type.is_symlink() {
-                manifest.skipped_symlinks += 1;
+                match RelPath::new(child_rel) {
+                    Ok(rel) => manifest.links.push(rel),
+                    Err(err) => manifest.conflicts.push(err),
+                }
                 continue;
             }
             let rel = match RelPath::new(child_rel) {
@@ -173,6 +179,8 @@ pub fn scan_with_progress(
                 progress(manifest.files.len());
             }
             if file_type.is_dir() {
+                // 目录本身也是镜像的一部分：记入清单（含空目录），拷贝模块据此建立目录结构。
+                manifest.dirs.push(rel);
                 pending.push(path);
             } else if file_type.is_file() {
                 let meta = match entry.metadata() {
@@ -200,6 +208,9 @@ pub fn scan_with_progress(
     }
 
     manifest.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    // 目录与链接同样排序：显式栈的遍历顺序不确定，排序保证多次运行的输出一致。
+    manifest.dirs.sort();
+    manifest.links.sort();
     progress(manifest.files.len());
     Ok(manifest)
 }
@@ -321,6 +332,20 @@ mod tests {
         // 5 + 1 = 6 字节。
         assert_eq!(manifest.total_bytes, 6);
         assert!(manifest.errors.is_empty());
+        // 目录也进入清单：`a`、`a/b` 与 `empty` 共三个（源根目录本身不在其中）。
+        let dirs: Vec<PathBuf> = manifest
+            .dirs
+            .iter()
+            .map(|d| d.as_path().to_path_buf())
+            .collect();
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("a"),
+                PathBuf::from("a/b"),
+                PathBuf::from("empty")
+            ]
+        );
         // 清单按路径排序，所以断言可以直接写出期望顺序。
         // 期望值用 `PathBuf` 而不是 `display()` 的字符串：`Path` 的比较按路径片段进行，
         // Windows 上的 `a\b\c.MOV` 与 `a/b/c.MOV` 因此相等，断言不必跟着平台换分隔符。
@@ -336,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_skips_symlinks_and_special() {
+    fn scan_collects_symlinks_and_special() {
         let src = tmpdir();
         let dst = tmpdir();
         fs::write(src.path().join("real.txt"), b"data").unwrap();
@@ -345,11 +370,14 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("real.txt", src.path().join("link.txt")).unwrap();
         let manifest = scan(src.path(), dst.path()).unwrap();
-        // 只有真实文件进入清单。
+        // 只有真实文件进入文件清单。
         assert_eq!(manifest.files.len(), 1);
-        // 链接被计入跳过，而不是静默消失。
+        // 链接进入清单而不是静默消失。
         #[cfg(unix)]
-        assert_eq!(manifest.skipped_symlinks, 1);
+        {
+            assert_eq!(manifest.links.len(), 1);
+            assert_eq!(manifest.links[0].display(), "link.txt");
+        }
     }
 
     #[cfg(unix)]

@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 /// 兼容旧版 sy 的临时文件前后缀：`.sy-xxxxxxxx.tmp`。
 pub const TMP_PREFIX: &str = ".sy-";
-// 与前缀配对使用，`looks_like_tmp` 同时检查两者，以及 oc-rsync 的 `.rsync-partial-` / `.~tmp~` 前缀。
+// 与前缀配对使用，`looks_like_tmp` 同时检查两者，以及历史遗留的 `.rsync-partial-` / `.~tmp~` 前缀。
 pub const TMP_SUFFIX: &str = ".tmp";
 /// 校验失败的文件被改名时追加的后缀。
 pub const ERROR_SUFFIX: &str = ".error";
