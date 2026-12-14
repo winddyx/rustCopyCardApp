@@ -77,7 +77,7 @@ pub struct CopyStats {
     pub files_updated: u64,
     /// 快检判定两侧一致、无需重传的常规文件数。
     pub files_skipped: u64,
-    /// 目标里被删除的条目数。
+    /// 目标里被删除的条目数：删除扫描与占位替换都逐项计数。
     pub files_deleted: u64,
     /// 重新传输的常规文件的总字节数（按源文件长度计）。
     pub bytes_transferred: u64,
@@ -135,9 +135,10 @@ fn create_directories(target: &Path, manifest: &Manifest, stats: &mut CopyStats)
         match fs::symlink_metadata(&path) {
             // 已经是目录：跳过。
             Ok(meta) if meta.file_type().is_dir() => continue,
-            // 文件或符号链接占位：移除自身（不跟随），再建目录。
+            // 文件或符号链接占位：移除自身（不跟随）并计数，再建目录。
             Ok(_) => {
                 remove_entry(&path)?;
+                stats.files_deleted += 1;
                 fs::create_dir_all(&path).map_err(|err| directory_error(&path, err))?;
             }
             // 不存在：直接创建。
@@ -328,7 +329,8 @@ fn quick_check_matches(final_path: &Path, entry: &Entry) -> bool {
 ///
 /// 目标位置已有相同指向的链接时跳过（重复运行不重复计数）；占位条目先移除：
 /// 目录连同内容整体移除（源在这个位置是链接，其下不可能有其文件，内容必然
-/// 都是镜像外的多余项），文件与链接只移除自身。
+/// 都是镜像外的多余项），文件与链接只移除自身。占位移除与删除扫描同一口径，
+/// 逐项计入 `files_deleted`。
 fn create_symlinks(
     source: &Path,
     target: &Path,
@@ -352,14 +354,14 @@ fn create_symlinks(
             }
         }
 
-        // 占位条目先移除。
+        // 占位条目先移除。目录占位用逐项计数的 `remove_subtree`：源在这个
+        // 位置是链接，其下不可能有源条目，也不可能有受保护条目，整体删除安全。
         if let Ok(meta) = fs::symlink_metadata(&dst_link) {
             if meta.file_type().is_dir() {
-                fs::remove_dir_all(&dst_link).map_err(|err| {
-                    Error::copy(format!("cannot remove {}: {err}", dst_link.display()))
-                })?;
+                remove_subtree(&dst_link, stats)?;
             } else {
                 remove_entry(&dst_link)?;
+                stats.files_deleted += 1;
             }
         }
 
@@ -486,6 +488,7 @@ fn delete_extraneous(
 /// 父目录被删除，且每一项都计数。
 ///
 /// 多余子树里不会有受保护条目（保护条目都在期望目录之下），因此整体删除是安全的。
+/// 另一个调用方是符号链接的目录占位：源在该位置是链接，其下同样不可能有受保护条目。
 fn remove_subtree(path: &Path, stats: &mut CopyStats) -> Result<()> {
     let mut pending = vec![(path.to_path_buf(), false)];
     while let Some((directory, emptied)) = pending.pop() {
@@ -550,9 +553,10 @@ fn apply_metadata(source: &Path, target: &Path, manifest: &Manifest, opts: &Opti
 
 /// 把 `src` 的权限与时间戳复制到 `dst`（文件与目录通用）。
 ///
-/// 时间戳需要打开句柄：`File::set_times` 在 Unix 上走 `futimens`，在 Windows 上
-/// 走 `SetFileTime`；目录同样用 `File::open` 打开（标准库为此带了
-/// `FILE_FLAG_BACKUP_SEMANTICS`）。创建时间不保留，与 rsync 的口径一致。
+/// 时间戳需要打开句柄：Unix 上只读打开即可（`futimens` 不要求写权限）；
+/// Windows 的 `SetFileTime` 要求句柄带 `FILE_WRITE_ATTRIBUTES`，打开目录还
+/// 需要 `FILE_FLAG_BACKUP_SEMANTICS`——与标准库路径版 `set_times` 同一组合。
+/// 创建时间不保留，与 rsync 一致。
 fn apply_one_metadata(src: &Path, dst: &Path) -> Result<()> {
     let meta = fs::metadata(src)
         .map_err(|err| Error::copy(format!("cannot read metadata for {}: {err}", src.display())))?;
@@ -569,6 +573,21 @@ fn apply_one_metadata(src: &Path, dst: &Path) -> Result<()> {
     if mtime.is_none() && atime.is_none() {
         return Ok(());
     }
+    // Windows：只带写属性权限打开，目录靠 `FILE_FLAG_BACKUP_SEMANTICS`。
+    // 两个常量的值与标准库内部定义一致（256 与 0x0200_0000）。
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 256;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dst)
+            .map_err(|err| Error::copy(format!("cannot open {}: {err}", dst.display())))?
+    };
+    // 其余平台：只读打开即可。
+    #[cfg(not(windows))]
     let file = File::open(dst)
         .map_err(|err| Error::copy(format!("cannot open {}: {err}", dst.display())))?;
     let mut times = FileTimes::new();
@@ -836,6 +855,93 @@ mod tests {
         )
         .unwrap();
         assert_eq!(again.files_created, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn placeholder_removal_counts_as_deleted() {
+        let src = tmpdir();
+        let dst = tmpdir();
+        // 源在这个位置是链接，目标却放了文件与目录占位：两种占位都要移除并计数。
+        write_file(src.path(), "real.bin", b"data");
+        std::os::unix::fs::symlink("real.bin", src.path().join("link.bin")).unwrap();
+        write_file(dst.path(), "link.bin", b"placeholder");
+        write_file(dst.path(), "dir-link/inner.bin", b"nested");
+
+        let manifest = manifest_of(src.path());
+        let stats = run(
+            src.path(),
+            dst.path(),
+            &manifest,
+            &options(),
+            &Observers::noop(),
+        )
+        .unwrap();
+
+        let link = dst.path().join("link.bin");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link replaces the file placeholder"
+        );
+        // 文件占位计 1 项；多余的 dir-link 子树（1 个文件 + 1 个目录）由删除扫描计 2 项。
+        assert_eq!(stats.files_deleted, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_placeholder_for_a_link_is_removed_and_counted() {
+        let src = tmpdir();
+        let dst = tmpdir();
+        write_file(src.path(), "real.bin", b"data");
+        std::os::unix::fs::symlink("real.bin", src.path().join("x")).unwrap();
+        // 目标在这个位置放了一棵目录：源是链接，其下内容都是镜像外的多余项。
+        write_file(dst.path(), "x/inner.bin", b"nested");
+
+        let manifest = manifest_of(src.path());
+        let stats = run(
+            src.path(),
+            dst.path(),
+            &manifest,
+            &options(),
+            &Observers::noop(),
+        )
+        .unwrap();
+
+        let x = dst.path().join("x");
+        assert!(
+            fs::symlink_metadata(&x).unwrap().file_type().is_symlink(),
+            "the link replaces the directory placeholder"
+        );
+        // 目录占位的 1 个文件与目录本身，逐项计 2 项。
+        assert_eq!(stats.files_deleted, 2);
+    }
+
+    #[test]
+    fn directory_replaces_a_file_placeholder_and_counts_it() {
+        let src = tmpdir();
+        let dst = tmpdir();
+        write_file(src.path(), "d/inner.bin", b"x");
+        // 目标在目录位置放了一个文件：先移除占位再建目录，占位计入删除。
+        write_file(dst.path(), "d", b"placeholder");
+
+        let manifest = manifest_of(src.path());
+        let stats = run(
+            src.path(),
+            dst.path(),
+            &manifest,
+            &options(),
+            &Observers::noop(),
+        )
+        .unwrap();
+
+        assert!(dst.path().join("d").is_dir());
+        assert_eq!(fs::read(dst.path().join("d/inner.bin")).unwrap(), b"x");
+        // 文件占位计 1 项删除；目录 d 与 inner.bin 计 2 项新建。
+        assert_eq!(stats.files_deleted, 1);
+        assert_eq!(stats.files_created, 2);
     }
 
     #[cfg(unix)]

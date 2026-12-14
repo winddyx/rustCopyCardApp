@@ -121,11 +121,11 @@ macOS 上需要的交叉工具链：
 ```bash
 rustup target add x86_64-unknown-linux-musl armv7-unknown-linux-musleabihf aarch64-unknown-linux-musl
 rustup target add x86_64-pc-windows-gnu     # Windows，另需 brew install mingw-w64
-brew install zig                            # musl 目标的 C 编译器/sysroot
+brew install zig                            # 仅用于 armv7 的空 libatomic.a
 ```
 
-`scripts/zig-cc.sh` 与 `scripts/zig-ar.sh` 把 `zig` 包装成交叉 C 编译器；链接由工具链的
-`rust-lld` 完成。`make dist` 每次先清空 `dist/`，不会留下旧工件。
+三个 Linux 二进制由工具链的 `rust-lld` 直接链接：v6 没有 C 依赖，不需要 C 编译器包装。
+`make dist` 每次先清空 `dist/`，不会留下旧工件。
 
 其他入口：`make test` 运行全部测试，`make lint` 运行 clippy 与格式检查，`make clean`
 删除 `target/` 与 `dist/`。
@@ -228,8 +228,7 @@ make test
 make lint
 ```
 
-`make test` 报告 63 个单元测试与 32 个集成测试。集成测试端到端运行真实二进制，
-不依赖任何外部组件。
+`make test` 报告 67 个单元测试，全部在库内运行，不依赖任何外部组件。
 
 ## 许可证
 

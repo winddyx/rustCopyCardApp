@@ -10,6 +10,7 @@ use std::fmt;
 /// 顶层错误分类，与退出码一一对应。
 ///
 /// 退出码：0 成功；1 复制或校验失败；2 用法错误；3 前置检查失败；130 被中断。
+/// 130 不由本类型承载：中断经 `stats.cancel` 标志走正常返回路径，见 `main.rs`。
 ///
 /// `#[derive(Debug)]` 是 `Result::unwrap` 等方法的要求，出错时打印的就是 Debug 形式。
 /// 这里没有派生 `Clone`：错误一旦构造出来就只在错误路径上传递一次，不需要复制。
@@ -22,9 +23,6 @@ pub enum Error {
     Preflight(String),
     // 复制阶段失败，包括内置拷贝模块返回的错误。它在 `main` 里对应退出码 1。
     Copy(String),
-    // 运行被 Ctrl-C 中断（复制或校验阶段）。载荷说明中断发生在哪里。
-    // 与其他变体不同，它不是"失败"，而是"结果不完整"，因此单独对应退出码 130。
-    Interrupted(String),
 }
 
 // 为 `Error` 实现方法。Rust 的数据与行为分开：`enum Error` 定义数据结构，
@@ -43,7 +41,6 @@ impl Error {
             Error::Usage(_) => 2,
             Error::Preflight(_) => 3,
             Error::Copy(_) => 1,
-            Error::Interrupted(_) => 130,
         }
     }
 
@@ -67,11 +64,6 @@ impl Error {
     /// 构造一个复制错误（退出码 1）。
     pub fn copy(msg: impl Into<String>) -> Self {
         Error::Copy(msg.into())
-    }
-
-    /// 构造一个中断错误（退出码 130）。
-    pub fn interrupted(msg: impl Into<String>) -> Self {
-        Error::Interrupted(msg.into())
     }
 
     /// 前置检查里最常见的失败是 IO 失败，这里把上下文和原始 `io::Error` 拼成一条信息。
@@ -100,7 +92,6 @@ impl fmt::Display for Error {
             Error::Usage(m) => write!(f, "usage error: {m}"),
             Error::Preflight(m) => write!(f, "preflight failed: {m}"),
             Error::Copy(m) => write!(f, "copy failed: {m}"),
-            Error::Interrupted(m) => write!(f, "interrupted: {m}"),
         }
     }
 }

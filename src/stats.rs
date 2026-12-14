@@ -158,7 +158,8 @@ pub const BYTE_UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
 /// 返回 `(f64, &'static str)`：单位来自常量数组，因此返回的引用必须标注
 /// `'static`，表示它指向的数据活得和程序一样久。
 pub fn human_bytes_parts(bytes: u64) -> (f64, &'static str) {
-    // 转成浮点再连续除以 1024，整数除法会丢掉小数部分。
+    // 转成浮点再连续除以 1024，整数除法会丢掉小数部分。f64 的尾数只有 52 位：
+    // 超过约 8 PiB 的字节数在显示上会有舍入误差，仅影响观感，不影响任何计数。
     let mut value = bytes as f64;
     // 单位下标从 0（字节）开始。
     let mut unit = 0;

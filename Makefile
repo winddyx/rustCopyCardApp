@@ -25,11 +25,9 @@ ARMV8_ARTIFACT := $(DIST)/$(BIN)-linux-armv8
 
 ARTIFACTS := $(MAC_ARTIFACT) $(WIN_ARTIFACT) $(X64_ARTIFACT) $(ARMV7_ARTIFACT) $(ARMV8_ARTIFACT)
 
-# The Linux binaries are static musl builds cross compiled with zig, which ships a
-# complete musl sysroot and libc. See scripts/zig-cc.sh for why the wrapper exists.
-ZIG_CC := $(CURDIR)/scripts/zig-cc.sh
-ZIG_AR := $(CURDIR)/scripts/zig-ar.sh
-# rust-lld links the self-contained musl targets without a C linker driver.
+# The Linux binaries are static musl builds: v6 carries no C dependencies, so rust-lld
+# links the self-contained musl targets directly and no C compiler wrapper is needed.
+# zig is only used for the empty libatomic.a on armv7 (see below).
 RUST_LLD := $(shell rustc --print sysroot)/lib/rustlib/$(shell rustc -vV | sed -n 's/^host: //p')/bin/rust-lld
 # armv7 needs -latomic on the link line; ARMv7 has native 64-bit atomics, so rustc's
 # compiler_builtins already provide the symbols and an empty archive satisfies the flag.
@@ -71,8 +69,6 @@ windows-x64:
 	@echo "built $(WIN_ARTIFACT)"
 
 linux-x64:
-	CC_x86_64_unknown_linux_musl=$(ZIG_CC) AR_x86_64_unknown_linux_musl=$(ZIG_AR) \
-	RCCA_ZIG_TARGET=x86_64-linux-musl \
 	CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=$(RUST_LLD) \
 	cargo build --release --target $(LNX_X64)
 	@mkdir -p $(DIST)
@@ -82,8 +78,6 @@ linux-x64:
 linux-armv7:
 	@mkdir -p $(ARMV7_SUPPORT)
 	zig ar cr $(ARMV7_SUPPORT)/libatomic.a
-	CC_armv7_unknown_linux_musleabihf=$(ZIG_CC) AR_armv7_unknown_linux_musleabihf=$(ZIG_AR) \
-	RCCA_ZIG_TARGET=arm-linux-musleabihf \
 	RUSTFLAGS="-L $(ARMV7_SUPPORT)" \
 	CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=$(RUST_LLD) \
 	cargo build --release --target $(LNX_ARMV7)
@@ -92,8 +86,6 @@ linux-armv7:
 	@echo "built $(ARMV7_ARTIFACT)"
 
 linux-armv8:
-	CC_aarch64_unknown_linux_musl=$(ZIG_CC) AR_aarch64_unknown_linux_musl=$(ZIG_AR) \
-	RCCA_ZIG_TARGET=aarch64-linux-musl \
 	CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$(RUST_LLD) \
 	cargo build --release --target $(LNX_ARMV8)
 	@mkdir -p $(DIST)

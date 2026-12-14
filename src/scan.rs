@@ -148,10 +148,29 @@ pub fn scan_with_progress(
             // 符号链接由拷贝模块原样重建，但 rcca 无法对它计算哈希：记入清单，
             // 由调用方计数并提示，而不是静默丢弃。
             if file_type.is_symlink() {
-                match RelPath::new(child_rel) {
-                    Ok(rel) => manifest.links.push(rel),
-                    Err(err) => manifest.conflicts.push(err),
+                let rel = match RelPath::new(child_rel) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        manifest.conflicts.push(err);
+                        continue;
+                    }
+                };
+                // 链接名同样要过路径规则：与临时文件规则撞车的名字会被下次
+                // 运行开头的清理删掉再重建，Windows 非法名则在拷贝时失败，
+                // 都在 preflight 一并挡住，与常规条目同一口径。
+                if let Some(problem) = path_problems(rel.as_path(), target_root) {
+                    manifest.conflicts.push(problem);
                 }
+                if let Some(problem) = windows_name_problems(rel.as_path()) {
+                    manifest.conflicts.push(problem);
+                }
+                if looks_like_tmp(rel.file_name()) {
+                    manifest.conflicts.push(format!(
+                        "source symlink name collides with the reserved temp file pattern: {}",
+                        rel.display()
+                    ));
+                }
+                manifest.links.push(rel);
                 continue;
             }
             let rel = match RelPath::new(child_rel) {
@@ -416,6 +435,24 @@ mod tests {
         let manifest = scan(src.path(), dst.path()).unwrap();
         // 形如 sy 临时文件的源文件必须被报告为冲突。
         assert!(!manifest.conflicts.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_names_go_through_the_same_path_rules() {
+        let src = tmpdir();
+        let dst = tmpdir();
+        fs::write(src.path().join("real.txt"), b"data").unwrap();
+        // 与临时文件规则撞车的链接名：会被下次运行开头的清理删掉再重建，
+        // 必须与常规文件同一口径挡住。
+        std::os::unix::fs::symlink("real.txt", src.path().join(".sy-0badc0de.tmp")).unwrap();
+
+        let manifest = scan(src.path(), dst.path()).unwrap();
+        assert!(
+            !manifest.conflicts.is_empty(),
+            "a tmp-named symlink must be a conflict: {:?}",
+            manifest.links
+        );
     }
 
     #[test]

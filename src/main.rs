@@ -71,6 +71,85 @@ fn run(cli: Cli) -> Result<i32> {
     };
 
     // ---------- 阶段 1：参数与卷的前置检查 ----------
+    let (source, target_root) = prepare_paths(&cli)?;
+    // 真正写一个探测文件来确认可写，而不是只看权限位。
+    check_writable(&target_root)?;
+    // 每次运行都清理上次中断留下的临时文件（替代旧版的 `--clean-stale`）：
+    // `.~tmp~` 暂存目录与半截的临时文件如果不先清掉，可能混进镜像结果。
+    let removed = clean_stale(&target_root);
+    if removed > 0 {
+        eprintln!(
+            "rcca: removed {removed} leftover temp file{}",
+            plural(removed)
+        );
+    }
+    // 目标卷的文件系统类型与可用空间快照；拿不到时 `probe_volume` 已打印警告。
+    let (fs_type, free) = probe_volume(&target_root);
+
+    // ---------- 阶段 2：遍历源目录，检查目标 ----------
+    // 在 preflight 警告打印完毕后再启动单行进度线程，避免 stderr 上的提示文本与进度行交错。
+    let (mut live, view) = Live::start(Arc::clone(&stats), ui::interactive(), style);
+    // 扫描、清单检查与可读性探测都在 `scan_and_filter` 里；返回过滤后的清单
+    // 与不可读文件的排除集合。
+    let (manifest, excluded) = scan_and_filter(&source, &target_root, &stats, &live, &view)?;
+    check_space_and_fat(&manifest, free, fs_type.as_deref())?;
+
+    // 这里刻意没有"清单为空就早退"的分支：清单为空也照常跑一遍拷贝模块，因为它还要建立空目录、
+    // 复制符号链接、按镜像语义删除目标里多出来的文件。
+
+    // ---------- 阶段 3：用内置拷贝模块镜像 ----------
+    // 总数拿到后才能计算百分比，因此在这一步才告诉进度行。
+    view.set_total(manifest.total_bytes);
+    view.set_files(manifest.files.len());
+    view.set_phase(Phase::Copy);
+
+    // 不可读文件以相对路径集合传入：拷贝模块不读取它们，删除扫描也保护它们在
+    // 目标里的旧副本。集合查找代替 glob 规则，文件名里的任何字符都按字面处理。
+    let copy_opts = CopyOptions {
+        // 镜像语义固定开启，命令行不提供关闭的开关。
+        delete: true,
+        excluded,
+    };
+    // 复制阶段之前就安装信号处理。v6 的拷贝在进程内执行且无法中途安全暂停
+    // （读写循环不能被打断后继续），因此复制期间的任何信号都直接退出（130）；
+    // `.~tmp~` 暂存与下次运行开头的清理是安全网。
+    let copying = Arc::new(AtomicBool::new(true));
+    install_signal_handler(&stats, &copying);
+
+    // 复制失败会作为 `Err` 直接返回（退出码 1）；中断则返回 130 并跳过汇总。
+    let copy = copy::run(
+        &source,
+        &target_root,
+        &manifest,
+        &copy_opts,
+        &progress_observer(&stats),
+    )?;
+    // 复制结束，信号处理从此进入"校验阶段"语义：第一次信号优雅停止。
+    copying.store(false, Ordering::SeqCst);
+    // 复制完成后对齐进度条的前半程字节数，使校验阶段从 50% 起步。
+    stats
+        .copied_bytes
+        .store(manifest.total_bytes, Ordering::Relaxed);
+
+    // 进度进入后半程（校验占另外一半）。
+    view.set_phase(Phase::Verify);
+    // 校验、停进度行、组装汇总与退出码映射都在 `verify_and_report` 里。
+    Ok(verify_and_report(
+        &manifest,
+        &source,
+        &target_root,
+        &copy,
+        &stats,
+        &mut live,
+        started,
+    ))
+}
+
+/// 阶段 1 的路径准备：规范化源与目标、做嵌套检查、创建目标目录。
+///
+/// 返回（源根目录，目标根目录），两者都已规范化。目标在嵌套检查通过之后
+/// 才创建，被拒绝的命令因此不会在源介质上留下空目录。
+fn prepare_paths(cli: &Cli) -> Result<(PathBuf, PathBuf)> {
     // `canonicalize` 把路径转成绝对路径并解析符号链接与 `.`/`..`，
     // 这样后续的嵌套判断和哈希都基于同一份真实路径。
     // `map_err` 把 `io::Error` 换成带上下文的 `Error::Preflight`，再用 `?` 提前返回。
@@ -121,26 +200,19 @@ fn run(cli: Cli) -> Result<i32> {
     if let Some(problem) = paths::nesting_problem(&source, &target_root) {
         return Err(Error::usage(problem));
     }
-    // 真正写一个探测文件来确认可写，而不是只看权限位。
-    check_writable(&target_root)?;
-    // 每次运行都清理上次中断留下的临时文件（替代旧版的 `--clean-stale`）：
-    // `.~tmp~` 暂存目录与半截的临时文件如果不先清掉，可能混进镜像结果。
-    {
-        let removed = clean_stale(&target_root);
-        if removed > 0 {
-            eprintln!(
-                "rcca: removed {removed} leftover temp file{}",
-                plural(removed)
-            );
-        }
-    }
+    Ok((source, target_root))
+}
 
+/// 取目标卷的文件系统类型与可用空间快照；拿不到时打印警告。
+///
+/// 这两项检查依赖平台能力：拿不到类型或容量时必须明说，不能让用户以为
+/// 已经检查过。Windows 上两者都返回 `None`，因此那里每次运行都会看到
+/// 这两行提示。
+fn probe_volume(target_root: &Path) -> (Option<String>, Option<u64>) {
     // 取目标卷的文件系统类型：FAT 系列有 4 GiB 单文件上限，需要提前拦截。
-    let fs_type = fs_type_name(&target_root);
+    let fs_type = fs_type_name(target_root);
     // 目标卷的可用空间在扫描结束后才能算需求，这里先取一次快照。
-    let free = free_space(&target_root);
-    // 这两项检查依赖平台能力：拿不到类型或容量时必须明说，不能让用户以为已经检查过。
-    // Windows 上两者都返回 `None`，因此那里每次运行都会看到这两行提示。
+    let free = free_space(target_root);
     if fs_type.is_none() {
         eprintln!(
             "rcca: warning: the target filesystem type is unknown on this platform, \
@@ -153,14 +225,24 @@ fn run(cli: Cli) -> Result<i32> {
              the space check is skipped"
         );
     }
+    (fs_type, free)
+}
 
-    // ---------- 阶段 2：遍历源目录，检查目标 ----------
-    // 在 preflight 警告打印完毕后再启动单行进度线程，避免 stderr 上的提示文本与进度行交错。
-    let (mut live, view) = Live::start(Arc::clone(&stats), ui::interactive(), style);
+/// 阶段 2：扫描源目录、挡住清单问题、探测可读性。
+///
+/// 返回过滤后的清单与不可读文件的排除集合。排除集合交给拷贝模块：那些文件
+/// 不被读取，删除扫描也保护它们在目标里的旧副本。
+fn scan_and_filter(
+    source: &Path,
+    target_root: &Path,
+    stats: &Arc<Stats>,
+    live: &Live,
+    view: &ui::LiveHandle,
+) -> Result<(scan::Manifest, HashSet<paths::RelPath>)> {
     // 传入闭包把扫描进度接到进度行上；`|files|` 借用外层的 `view`。
     // `&mut` 是因为回调参数的类型是 `&mut dyn FnMut(usize)`，闭包要能被反复调用。
     let mut manifest =
-        scan::scan_with_progress(&source, &target_root, &mut |files| view.set_scanned(files))
+        scan::scan_with_progress(source, target_root, &mut |files| view.set_scanned(files))
             .map_err(|err| Error::preflight_io("traversing the source failed", err))?;
 
     // 遍历本身出错（目录读不到等）：报出总数与第一条原因。
@@ -212,7 +294,7 @@ fn run(cli: Cli) -> Result<i32> {
     // 逐个打开源文件确认可读；结果只包含失败项，因此列表为空即全部可读。
     // v5 起不可读文件一律跳过：计数并记入失败列表，运行结束时退出码为 1，
     // 其余文件照常镜像与校验，不因个别坏文件让整次运行前功尽弃。
-    let unreadable = scan::probe_readable(&source, &manifest.files);
+    let unreadable = scan::probe_readable(source, &manifest.files);
     if !unreadable.is_empty() {
         let bad: HashSet<&paths::RelPath> = unreadable.iter().map(|(rel, _)| rel).collect();
         manifest.files.retain(|entry| !bad.contains(&entry.rel));
@@ -228,6 +310,17 @@ fn run(cli: Cli) -> Result<i32> {
         ));
     }
 
+    // 集合查找代替 glob 规则，文件名里的任何字符都按字面处理。
+    let excluded: HashSet<paths::RelPath> = unreadable.iter().map(|(rel, _)| rel.clone()).collect();
+    Ok((manifest, excluded))
+}
+
+/// 剩余空间与 FAT 上限检查：扫描结束、清单总量确定后才能算需求。
+fn check_space_and_fat(
+    manifest: &scan::Manifest,
+    free: Option<u64>,
+    fs_type: Option<&str>,
+) -> Result<()> {
     // 剩余空间检查：`saturating_mul` 在上溢时停在最大值，不会 panic。
     if let Some(free) = free {
         // 需要 102%（给临时文件和原地替换留余量）再加 64 MiB 余量。
@@ -242,7 +335,7 @@ fn run(cli: Cli) -> Result<i32> {
     }
 
     // FAT 系列文件系统单文件上限 4 GiB，超过就提前拒绝，避免复制到一半失败。
-    if is_fat_family(fs_type.as_deref()) {
+    if is_fat_family(fs_type) {
         // `4 * 1024 * 1024 * 1024 - 1`：4 GiB 减一字节，是能写入的最大值。
         const FAT32_MAX: u64 = 4 * 1024 * 1024 * 1024 - 1;
         // `find` 找到第一个超限文件就停，返回 `Option`。
@@ -254,59 +347,41 @@ fn run(cli: Cli) -> Result<i32> {
             )));
         }
     }
+    Ok(())
+}
 
-    // 这里刻意没有"清单为空就早退"的分支：清单为空也照常跑一遍拷贝模块，因为它还要建立空目录、
-    // 复制符号链接、按镜像语义删除目标里多出来的文件。
+/// 进度回调：把拷贝模块的字节与文件完成事件接到统计上。
+///
+/// 快检命中只计字节、不计文件数；常规文件完成时才递增文件计数。
+fn progress_observer(stats: &Arc<Stats>) -> Observers {
+    let stats_for_bytes = Arc::clone(stats);
+    Observers {
+        on_bytes: Box::new(move |bytes, transferred_file| {
+            stats_for_bytes
+                .copied_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+            if transferred_file {
+                stats_for_bytes.copied_files.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+    }
+}
 
-    // ---------- 阶段 3：用内置拷贝模块镜像 ----------
-    // 总数拿到后才能计算百分比，因此在这一步才告诉进度行。
-    view.set_total(manifest.total_bytes);
-    view.set_files(manifest.files.len());
-    view.set_phase(Phase::Copy);
-
-    // 不可读文件以相对路径集合传入：拷贝模块不读取它们，删除扫描也保护它们在
-    // 目标里的旧副本。集合查找代替 glob 规则，文件名里的任何字符都按字面处理。
-    let excluded: HashSet<paths::RelPath> = unreadable.iter().map(|(rel, _)| rel.clone()).collect();
-    let copy_opts = CopyOptions {
-        // 镜像语义固定开启，命令行不提供关闭的开关。
-        delete: true,
-        excluded,
-    };
-    let observers = {
-        let stats_for_bytes = Arc::clone(&stats);
-        Observers {
-            on_bytes: Box::new(move |bytes, transferred_file| {
-                stats_for_bytes
-                    .copied_bytes
-                    .fetch_add(bytes, Ordering::Relaxed);
-                if transferred_file {
-                    stats_for_bytes.copied_files.fetch_add(1, Ordering::Relaxed);
-                }
-            }),
-        }
-    };
-    // 复制阶段之前就安装信号处理。v6 的拷贝在进程内执行且无法中途安全暂停
-    // （读写循环不能被打断后继续），因此复制期间的任何信号都直接退出（130）；
-    // `.~tmp~` 暂存与下次运行开头的清理是安全网。
-    let copying = Arc::new(AtomicBool::new(true));
-    install_signal_handler(&stats, &copying);
-
-    // 复制失败会作为 `Err` 直接返回（退出码 1）；中断则返回 130 并跳过汇总。
-    let copy = copy::run(&source, &target_root, &manifest, &copy_opts, &observers)?;
-    // 复制结束，信号处理从此进入"校验阶段"语义：第一次信号优雅停止。
-    copying.store(false, Ordering::SeqCst);
-    // 复制完成后对齐进度条的前半程字节数，使校验阶段从 50% 起步。
-    stats
-        .copied_bytes
-        .store(manifest.total_bytes, Ordering::Relaxed);
-
-    // ---------- 阶段 4：逐个文件双向同时计算哈希并比较 ----------
+/// 阶段 4 与汇总：校验、停进度行、组装汇总、映射退出码。
+///
+/// 退出码：130 中断（优先）；1 有失败；0 全部通过。
+fn verify_and_report(
+    manifest: &scan::Manifest,
+    source: &Path,
+    target_root: &Path,
+    copy_stats: &copy::CopyStats,
+    stats: &Arc<Stats>,
+    live: &mut Live,
+    started: Instant,
+) -> i32 {
     // 校验阶段复用同一个处理函数：第一次 Ctrl-C 在文件之间停下并打印汇总，第二次立即退出。
-
-    // 进度进入后半程（校验占另外一半）。
-    view.set_phase(Phase::Verify);
     // 这里同时借用清单、两个根目录、块大小与统计；返回一份报告，不抛错误。
-    let verify_report = verify::run(&manifest.files, &source, &target_root, VERIFY_CHUNK, &stats);
+    let verify_report = verify::run(&manifest.files, source, target_root, VERIFY_CHUNK, stats);
     // 校验结束后立刻停掉进度行，让随后的汇总独占输出。
     live.finish();
 
@@ -317,7 +392,6 @@ fn run(cli: Cli) -> Result<i32> {
         stats.note_failure("verification was interrupted".to_string());
     }
 
-    // ---------- 汇总 ----------
     // 本次真正搬运的常规文件数：进度回调只对完成的常规文件递增。
     let transferred_files = stats.copied_files.load(Ordering::Relaxed);
     // 样例列表有上限，计数没有上限：因此计数用 `failure_count`，列表只作为样例。
@@ -339,23 +413,23 @@ fn run(cli: Cli) -> Result<i32> {
 
     // 汇总结构体在这里一次性组装好，随后交给 `report::print` 排版。
     let summary = Summary {
-        source: source.clone(),
-        target: target_root.clone(),
+        source: source.to_path_buf(),
+        target: target_root.to_path_buf(),
         // 清单里的文件数与总字节数即"应复制"的口径。
         files_total: manifest.files.len(),
         bytes_total: manifest.total_bytes,
         // 到此为止的总耗时。
         elapsed: started.elapsed(),
         // 下面四个计数来自内置拷贝模块的汇总。
-        created: copy.files_created,
-        updated: copy.files_updated,
+        created: copy_stats.files_created,
+        updated: copy_stats.files_updated,
         // 跳过的常规文件 = 清单总数 - 本次真正搬运的常规文件数，再加上 preflight 跳过的不可读文件。
         skipped: manifest.files.len().saturating_sub(transferred_files)
             + stats.files_skipped.load(Ordering::Relaxed),
-        deleted: copy.files_deleted as usize,
+        deleted: copy_stats.files_deleted as usize,
         // 实际搬运的文件数与字节数来自 rcca 自己的回调统计与拷贝模块汇总。
         transferred_files,
-        bytes_transferred: copy.bytes_transferred,
+        bytes_transferred: copy_stats.bytes_transferred,
         // 校验结果：通过数、失败数、检查过的字节数。
         verified: verify_report.matched,
         verify_failed: verify_failed(&verify_report),
@@ -369,14 +443,14 @@ fn run(cli: Cli) -> Result<i32> {
 
     // 中断优先：即使同时有失败，也返回 130 表明结果不完整。
     if interrupted {
-        return Ok(130);
+        return 130;
     }
     // 有失败返回 1，全部通过返回 0；这里返回退出码而不是结束进程，
     // 由 `main` 统一调用 `std::process::exit`。
     if summary.failure_count == 0 {
-        Ok(0)
+        0
     } else {
-        Ok(1)
+        1
     }
 }
 

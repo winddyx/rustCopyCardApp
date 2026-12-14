@@ -3,7 +3,7 @@
 ## Identity
 
 - Package `rustcopycardapp`; library and binary are both `rcca` (`[lib]` / `[[bin]]` in
-  `Cargo.toml`). Current version is `6.0.0`.
+  `Cargo.toml`). Current version is `6.0.1`.
 - Working branch `v6`; branch `v5` keeps the vendored-engine implementation for reference,
   and branches `v1`/`v2`/`v3`/`v4` keep the earlier engines (hand-written, embedded sy,
   embedded oc-rsync, external engine process). The v6 line removes the vendored engine
@@ -59,9 +59,10 @@
   directories + new symlinks (existing entries are neither recreated nor counted, so a
   re-run reports 0); `files_updated` = regular files that already existed at the final path
   and were retransferred; `files_skipped` = quick-check matches (size equal, mtime within
-  `MTIME_TOLERANCE`); `files_deleted` = entries removed by the delete scan, counted one by
-  single — a failing delete aborts the run, so nothing undeleable is ever counted as
-  deleted; `bytes_transferred` = source sizes of the retransferred files.
+  `MTIME_TOLERANCE`); `files_deleted` = entries removed by the delete scan and by
+  placeholder replacement (a file or directory standing where the manifest wants another
+  entry), counted one by single — a failing delete aborts the run, so nothing undeleable
+  is ever counted as deleted; `bytes_transferred` = source sizes of the retransferred files.
 - The progress line's copy counter is `Stats::copied_files`, incremented by the observer
   only when a regular file finishes (`on_bytes(0, true)`); quick-check matches add
   bytes but not file counts.
@@ -77,13 +78,12 @@
   `x86_64-pc-windows-gnu`, `x86_64-unknown-linux-musl`,
   `armv7-unknown-linux-musleabihf`, `aarch64-unknown-linux-musl`. Artifacts are the five
   `dist/rcca-*` files and `SHA256SUMS` (five entries). Everything is inside the binary.
-- Cross compiling needs the rustup targets above, Homebrew `mingw-w64` for Windows and
-  `zig` for the musl Linux targets. `scripts/zig-cc.sh` / `scripts/zig-ar.sh` wrap zig as
-  the C compiler and `rust-lld` links. armv7 additionally links an empty `libatomic.a`
-  (ARMv7 has native 64-bit atomics) that the recipe creates under `target/armv7-support`.
-- `make test` (`cargo test`): 63 unit tests in `src/`, 32 integration tests in `tests/`
-  (`cli_flow.rs`, `failure_paths.rs`). Integration tests run the real binary end to end;
-  nothing external is needed on the test machine.
+- Cross compiling needs the rustup targets above and Homebrew `mingw-w64` for Windows;
+  `zig` is only used for the empty `libatomic.a` on armv7 (ARMv7 has native 64-bit
+  atomics) that the recipe creates under `target/armv7-support`. v6 has no C
+  dependencies, so `rust-lld` links the static musl targets directly.
+- `make test` (`cargo test`): unit tests in `src/` (67 at the time of writing). Nothing
+  external is needed on the test machine.
 - `make lint`: `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
 
 ## Invariants
@@ -146,9 +146,11 @@
   module's byte totals; the `Verify` row's byte figure covers only the files whose source
   side was actually hashed (`checked_bytes`), so a missing target contributes 0.
 - Symlinks are collected in `Manifest::links` and reported as a stderr note,
-  never silently dropped. A source that holds only symlinks has an empty file list but is
-  still copied. Special files never reach the copy: they fail the preflight
-  (`skipped_special` and `first_special` only build that message).
+  never silently dropped. Their names go through the same path rules as regular entries
+  (length, Windows-reserved names, temp-name pattern), so a bad link name fails the
+  preflight instead of colliding with the startup cleanup later. A source that holds only
+  symlinks has an empty file list but is still copied. Special files never reach the copy:
+  they fail the preflight (`skipped_special` and `first_special` only build that message).
 - Both phases are serial. Within each verification file, source and target are read and
   hashed simultaneously in two scoped threads; each side streams sequentially, so nothing
   random-accesses the card or the disk. Verification collects one outcome per file and
@@ -166,8 +168,8 @@
 - Interface changes update the `src/ui.rs` unit tests (column alignment, degradation
   order, width bound) and the sample in `README.md`.
 - Changes that touch copy semantics (mirror delete, progress accounting, excludes,
-  verification outcomes) run `tests/cli_flow.rs` and `tests/failure_paths.rs` and keep the
-  exit codes above intact.
+  verification outcomes) extend the unit tests in `src/` and keep the exit codes above
+  intact.
 
 ## Documentation
 

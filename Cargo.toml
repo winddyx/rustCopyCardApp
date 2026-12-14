@@ -1,6 +1,6 @@
 [package]
 name = "rustcopycardapp"
-version = "6.0.0"
+version = "6.0.1"
 edition = "2021"
 description = "Camera card verification and copy tool: built-in serial mirror plus bidirectional XXH64 verification"
 license = "GPL-3.0-or-later"
@@ -24,9 +24,7 @@ unicode-width = "0.2"
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
 [dev-dependencies]
-assert_cmd = "2"
 filetime = "0.2"
-predicates = "3"
 tempfile = "3"
 
 [profile.release]
