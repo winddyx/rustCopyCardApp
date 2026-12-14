@@ -1,6 +1,6 @@
 [package]
 name = "rustcopycardapp"
-version = "6.0.2"
+version = "6.0.3"
 edition = "2021"
 description = "Camera card verification and copy tool: built-in serial mirror plus bidirectional XXH64 verification"
 license = "GPL-3.0-or-later"

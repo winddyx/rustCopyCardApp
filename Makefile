@@ -33,6 +33,11 @@ RUST_LLD := $(shell rustc --print sysroot)/lib/rustlib/$(shell rustc -vV | sed -
 # compiler_builtins already provide the symbols and an empty archive satisfies the flag.
 ARMV7_SUPPORT := $(CURDIR)/target/armv7-support
 
+# 脱敏：panic 位置等元数据默认会带上构建机的家目录路径（含用户名）并进入每个产物，
+# 用 --remap-path-prefix 把它重映射到中性前缀。$(HOME) 由 make 在构建时展开，
+# 规则本身不含个人路径，换机器无需修改。
+HOME_REMAP := $(if $(HOME),--remap-path-prefix=$(HOME)=/build)
+
 .PHONY: all dist makedist macos-arm64 windows-x64 linux-x64 linux-armv7 linux-armv8 checksums test lint clean
 
 all: dist
@@ -57,18 +62,21 @@ dist:
 makedist: dist
 
 macos-arm64:
+	RUSTFLAGS="$(HOME_REMAP)" \
 	cargo build --release --target $(MAC_TARGET)
 	@mkdir -p $(DIST)
 	install -m 0755 target/$(MAC_TARGET)/release/$(BIN) $(MAC_ARTIFACT)
 	@echo "built $(MAC_ARTIFACT)"
 
 windows-x64:
+	RUSTFLAGS="$(HOME_REMAP)" \
 	cargo build --release --target $(WIN_TARGET)
 	@mkdir -p $(DIST)
 	install -m 0755 target/$(WIN_TARGET)/release/$(BIN).exe $(WIN_ARTIFACT)
 	@echo "built $(WIN_ARTIFACT)"
 
 linux-x64:
+	RUSTFLAGS="$(HOME_REMAP)" \
 	CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=$(RUST_LLD) \
 	cargo build --release --target $(LNX_X64)
 	@mkdir -p $(DIST)
@@ -78,7 +86,7 @@ linux-x64:
 linux-armv7:
 	@mkdir -p $(ARMV7_SUPPORT)
 	zig ar cr $(ARMV7_SUPPORT)/libatomic.a
-	RUSTFLAGS="-L $(ARMV7_SUPPORT)" \
+	RUSTFLAGS="-L $(ARMV7_SUPPORT) $(HOME_REMAP)" \
 	CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=$(RUST_LLD) \
 	cargo build --release --target $(LNX_ARMV7)
 	@mkdir -p $(DIST)
@@ -86,6 +94,7 @@ linux-armv7:
 	@echo "built $(ARMV7_ARTIFACT)"
 
 linux-armv8:
+	RUSTFLAGS="$(HOME_REMAP)" \
 	CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$(RUST_LLD) \
 	cargo build --release --target $(LNX_ARMV8)
 	@mkdir -p $(DIST)
